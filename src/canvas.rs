@@ -4079,6 +4079,9 @@ pub struct BoardEdit {
     pub preedit: String,
     /// Whether the caret is on this half of its blink.
     pub caret: bool,
+    /// How far the row's card has opened, 0 to 1: the row turning into a field is a change of kind, and
+    /// it arrives on the same spring every other pop-out uses.
+    pub grow: f32,
 }
 
 /// What the edit-mode toolbar shows: the active tool, the active colour, the active size in

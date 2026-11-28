@@ -135,7 +135,9 @@ pub fn rename_key(keysym: Keysym, ok: bool) -> RenameKey {
         // `Ctrl+V` is a paste, and a name is pasted like any other text.
         Keysym::BackSpace | Keysym::Delete => RenameKey::Buffer,
         Keysym::V => RenameKey::Buffer,
-        Keysym::Left | Keysym::Right | Keysym::Up | Keysym::Down => RenameKey::Ignore,
+        // Left and right move the caret inside the name. Up and down are no help in a one-line field.
+        Keysym::Left | Keysym::Right => RenameKey::Buffer,
+        Keysym::Up | Keysym::Down => RenameKey::Ignore,
         _ if ok => RenameKey::Buffer,
         _ => RenameKey::Ignore,
     }
@@ -474,10 +476,12 @@ impl KeyboardHandler for App {
                                 self.edit_buffer(|b| b.insert(&text));
                             }
                         }
-                        EditAction::EndText
-                        | EditAction::Newline
-                        | EditAction::Move(_)
-                        | EditAction::InputMethod => {}
+                        // The caret goes where the arrow keys say, so a name can be corrected in the
+                        // middle rather than only at its end.
+                        EditAction::Move(caret) => self.edit_buffer(|b| {
+                            b.move_cursor(caret);
+                        }),
+                        EditAction::EndText | EditAction::Newline | EditAction::InputMethod => {}
                     }
                 }
                 RenameKey::Ignore => {}
@@ -560,8 +564,11 @@ impl KeyboardHandler for App {
                         self.edit_buffer(|buffer| buffer.insert(&text));
                     }
                 }
+                EditAction::Move(caret) => self.edit_buffer(|b| {
+                    b.move_cursor(caret);
+                }),
                 EditAction::EndText => self.close_search(),
-                EditAction::Newline | EditAction::Move(_) | EditAction::InputMethod => {}
+                EditAction::Newline | EditAction::InputMethod => {}
             }
             // A typed character or a deletion changes what the query finds, and the field's own text is
             // read off the rail's snapshot: both are rebuilt here rather than on the next frame's hover.

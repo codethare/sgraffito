@@ -470,7 +470,13 @@ fn a_rename_commits_on_enter_and_cancels_on_escape() {
     assert_eq!(rename_key(Keysym::Escape, true), RenameKey::Cancel);
     assert_eq!(rename_key(Keysym::BackSpace, true), RenameKey::Buffer);
     assert_eq!(rename_key(Keysym::V, true), RenameKey::Buffer);
-    assert_eq!(rename_key(Keysym::Left, true), RenameKey::Ignore);
+    assert_eq!(rename_key(Keysym::Left, true), RenameKey::Buffer);
+    assert_eq!(rename_key(Keysym::Right, true), RenameKey::Buffer);
+    assert_eq!(
+        rename_key(Keysym::Up, true),
+        RenameKey::Ignore,
+        "a name is one line: up and down have nowhere to go"
+    );
     assert_eq!(rename_key(Keysym::p, true), RenameKey::Buffer);
     assert_eq!(rename_key(Keysym::p, false), RenameKey::Ignore);
 }

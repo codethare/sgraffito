@@ -1002,6 +1002,7 @@ impl App {
                         cursor: rename.text.cursor,
                         preedit: rename.preedit.clone(),
                         caret: caret_visible(rename.since.elapsed()),
+                        grow: hover_grow(Some(rename.since), Instant::now()),
                     }),
                     delete_confirm: self.delete_confirm.clone(),
                     boards: self
@@ -2729,6 +2730,10 @@ impl App {
             || self
                 .palette_since
                 .is_some_and(|started| now.saturating_duration_since(started) < TOOLBAR_ANIM)
+            || self
+                .rename
+                .as_ref()
+                .is_some_and(|rename| rename.since.elapsed() < TOOLBAR_ANIM)
             || zoom_in_flight(self.outputs.values().map(|out| out.zoom))
             || self.outputs.values().any(|out| out.motion.quality() < 1.0)
             || self.ai_arriving()

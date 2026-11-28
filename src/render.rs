@@ -3381,6 +3381,12 @@ impl Renderer {
                     _ => None,
                 };
                 if let Some((cursor, caret, preedit)) = field {
+                    // The row turning into a field is a change of kind: it wears a card, and the card
+                    // opens on the same spring every other pop-out uses instead of appearing.
+                    let grow = toolbar.rename.as_ref().map_or(1.0, |edit| edit.grow);
+                    let mut fill = parse_hex(TOOLBAR_BLOCK_FILL);
+                    fill[3] = (fill[3] as f32 * grow.clamp(0.0, 1.0)) as u8;
+                    round_rect(pixmap, capsule, TOOLBAR_RADIUS * scale, fill, None);
                     let typed: String = label.chars().take(cursor).collect();
                     let text_width = self.text_width(label, TOOLBAR_TEXT_SIZE);
                     let x = label_origin(position, capsule, bare, text_width)
@@ -3388,9 +3394,11 @@ impl Renderer {
                     if caret {
                         let caret = Rect {
                             x: x * scale,
-                            y: (capsule.y + TOOLBAR_BLOCK * 0.2) * scale,
-                            w: TOOLBAR_HAIRLINE.max(1.0) * scale,
-                            h: TOOLBAR_BLOCK * 0.6 * scale,
+                            // Two pixels wide and most of the row's height: a one-pixel hairline on a
+                            // dark row was a caret nobody could find.
+                            y: (capsule.y + TOOLBAR_BLOCK * 0.12) * scale,
+                            w: 2.0 * scale,
+                            h: TOOLBAR_BLOCK * 0.76 * scale,
                         };
                         round_rect(pixmap, caret, 0.0, parse_hex(TOOLBAR_ACCENT), None);
                     }
@@ -8424,6 +8432,7 @@ mod tests {
         toolbar.rename = Some(crate::canvas::BoardEdit {
             index: 0,
             new: false,
+            grow: 1.0,
             text: "left".into(),
             cursor: 4,
             preedit: String::new(),
@@ -8489,6 +8498,7 @@ mod tests {
                 cursor: text.chars().count(),
                 preedit: String::new(),
                 caret: true,
+                grow: 1.0,
             });
             let mut renderer = Renderer::new();
             let pill = renderer.toolbar_pill(
@@ -10169,6 +10179,7 @@ mod tests {
             cursor: 6,
             preedit: String::new(),
             caret: true,
+            grow: 1.0,
         });
         let rows = board_rows(&rail, 6);
         assert_eq!(row_label(&rail, rows.last().unwrap()), "garden");
@@ -10176,6 +10187,7 @@ mod tests {
         rail.rename = Some(crate::canvas::BoardEdit {
             index: 0,
             new: false,
+            grow: 1.0,
             text: "shed".into(),
             cursor: 4,
             preedit: String::new(),
