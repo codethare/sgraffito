@@ -3230,6 +3230,37 @@ impl Renderer {
                     None => 0.0,
                 };
                 let label = row_label(toolbar, &control.block);
+                // A text row — a board's name or the search — is decided here, so its card goes down
+                // before anything is written on it: painted after, the card covered the very text it is
+                // there to hold.
+                let field = match control.block.action {
+                    Some(ToolbarAction::Board(index)) => toolbar
+                        .rename
+                        .as_ref()
+                        .filter(|edit| edit.index == index)
+                        .map(|edit| (edit.cursor, edit.caret, edit.preedit.as_str(), edit.grow)),
+                    Some(ToolbarAction::NewBoard) => toolbar
+                        .rename
+                        .as_ref()
+                        .filter(|edit| edit.new)
+                        .map(|edit| (edit.cursor, edit.caret, edit.preedit.as_str(), edit.grow)),
+                    Some(ToolbarAction::Search) => toolbar.search.as_ref().map(|search| {
+                        (
+                            search.query.cursor,
+                            search.caret,
+                            search.preedit.as_str(),
+                            1.0,
+                        )
+                    }),
+                    _ => None,
+                };
+                if let Some((_, _, _, grow)) = field {
+                    // The row turning into a field is a change of kind: it wears a card, and the card
+                    // opens on the same spring every other pop-out uses instead of appearing.
+                    let mut fill = parse_hex(TOOLBAR_BLOCK_FILL);
+                    fill[3] = (fill[3] as f32 * grow.clamp(0.0, 1.0)) as u8;
+                    round_rect(pixmap, capsule, TOOLBAR_RADIUS * scale, fill, None);
+                }
                 let button_rect = |slot: f32| {
                     let local = if position.horizontal() {
                         RailRect {
@@ -3257,7 +3288,11 @@ impl Renderer {
                         capsule.y,
                         TOOLBAR_BLOCK,
                         TOOLBAR_TEXT_SIZE,
-                        TOOLBAR_LABEL_TEXT,
+                        if field.is_some() {
+                            TOOLBAR_FOREGROUND
+                        } else {
+                            TOOLBAR_LABEL_TEXT
+                        },
                         label,
                     );
                     // The label is uncovered by the capsule growing over it: a glyph appears once
@@ -3363,30 +3398,7 @@ impl Renderer {
                 }
                 // The caret sits after the buffer's text, and the preedit after the caret: a name — or a
                 // search query — is typed in its row the way a text box is typed in the canvas.
-                let field = match control.block.action {
-                    Some(ToolbarAction::Board(index)) => toolbar
-                        .rename
-                        .as_ref()
-                        .filter(|edit| edit.index == index)
-                        .map(|edit| (edit.cursor, edit.caret, edit.preedit.as_str())),
-                    Some(ToolbarAction::NewBoard) => toolbar
-                        .rename
-                        .as_ref()
-                        .filter(|edit| edit.new)
-                        .map(|edit| (edit.cursor, edit.caret, edit.preedit.as_str())),
-                    Some(ToolbarAction::Search) => toolbar
-                        .search
-                        .as_ref()
-                        .map(|search| (search.query.cursor, search.caret, search.preedit.as_str())),
-                    _ => None,
-                };
-                if let Some((cursor, caret, preedit)) = field {
-                    // The row turning into a field is a change of kind: it wears a card, and the card
-                    // opens on the same spring every other pop-out uses instead of appearing.
-                    let grow = toolbar.rename.as_ref().map_or(1.0, |edit| edit.grow);
-                    let mut fill = parse_hex(TOOLBAR_BLOCK_FILL);
-                    fill[3] = (fill[3] as f32 * grow.clamp(0.0, 1.0)) as u8;
-                    round_rect(pixmap, capsule, TOOLBAR_RADIUS * scale, fill, None);
+                if let Some((cursor, caret, preedit, _)) = field {
                     let typed: String = label.chars().take(cursor).collect();
                     let text_width = self.text_width(label, TOOLBAR_TEXT_SIZE);
                     let x = label_origin(position, capsule, bare, text_width)
