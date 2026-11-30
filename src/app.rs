@@ -457,6 +457,10 @@ pub struct App {
     /// The inside colour new closed shapes take, as a palette index. `None` is no fill, which is where a
     /// run starts: the rail's fill swatch is the only way to give a shape an inside.
     pub(crate) fill_idx: Option<usize>,
+    /// Which control of the AI panel the pointer is on, and when it got there: the wash opens on the
+    /// same spring the rail's blocks use.
+    pub(crate) ai_hover: Option<crate::canvas::AiButton>,
+    ai_hover_since: Option<Instant>,
     /// The keyword search, while its card is open. `None` is closed: the drawer's row and `/` open it.
     pub(crate) search: Option<Search>,
     /// When the search card opened, which is what its caret blinks from.
@@ -734,6 +738,8 @@ impl App {
             fill_idx: None,
             search: None,
             search_since: Instant::now(),
+            ai_hover: None,
+            ai_hover_since: None,
             last_text_press: None,
             last_container_press: None,
             linear_drag: None,
@@ -1835,6 +1841,8 @@ impl App {
     /// Take the keyboard out of the panel's input line and leave the panel open: a press on the canvas
     /// goes on to draw, but the conversation stays readable.
     pub(crate) fn blur_ai(&mut self) {
+        self.ai_hover = None;
+        self.ai_hover_since = None;
         if !self.ai.focus && self.ai.session().preedit.is_empty() {
             return;
         }
@@ -1905,6 +1913,9 @@ impl App {
             view.burst = burst;
         }
         view.grow = hover_grow(self.ai.open_since, Instant::now());
+        view.focus = self.ai.focus;
+        view.hover = self.ai_hover;
+        view.hover_grow = hover_grow(self.ai_hover_since, Instant::now());
         let preview = self.ai.session().preview.clone();
         for (output_key, out) in self.outputs.iter_mut() {
             let had_panel = out.overlay.ai.is_some();
@@ -2734,6 +2745,9 @@ impl App {
                 .rename
                 .as_ref()
                 .is_some_and(|rename| rename.since.elapsed() < TOOLBAR_ANIM)
+            || self
+                .ai_hover_since
+                .is_some_and(|started| now.saturating_duration_since(started) < TOOLBAR_ANIM)
             || zoom_in_flight(self.outputs.values().map(|out| out.zoom))
             || self.outputs.values().any(|out| out.motion.quality() < 1.0)
             || self.ai_arriving()
@@ -2781,6 +2795,10 @@ impl App {
     fn desired_cursor(&self) -> CursorShape {
         if self.mode == Mode::Locked || self.pointer_over_toolbar {
             return CursorShape::Default;
+        }
+        // The panel is interface, and its one text field says so with an I-beam.
+        if self.ai_hover == Some(crate::canvas::AiButton::Input) {
+            return CursorShape::Text;
         }
         if self.pan.is_some() {
             return CursorShape::Grabbing;
@@ -4017,6 +4035,30 @@ impl App {
             .scroll
             .max((search.focus + 1).saturating_sub(SEARCH_WINDOW));
         self.refresh_toolbar();
+    }
+
+    /// The pointer crossed onto another control of the AI panel, or off it. The wash opens from nothing
+    /// when it lands on a new one, and the pointer takes the shape that control implies.
+    pub(crate) fn hover_ai(&mut self, over: Option<crate::canvas::AiButton>) {
+        if over == self.ai_hover {
+            return;
+        }
+        self.ai_hover = over;
+        self.ai_hover_since = over.map(|_| Instant::now());
+        self.sync_cursor();
+        self.refresh_ai();
+    }
+
+    /// Send the request that failed once more. The transcript already holds the question, so the
+    /// question and the empty answer beside it are taken back and the same words sent in their place:
+    /// one attempt in the log, not two.
+    pub(crate) fn retry_ai(&mut self) {
+        let Some(question) = self.ai.session().failed_question() else {
+            return;
+        };
+        self.ai.session_mut().forget_failed();
+        self.ai.session_mut().input = TextBuffer::new(question);
+        self.send_ai();
     }
 
     /// Re-run the query over the board the keyboard's output shows. The hits are indices into that

@@ -368,6 +368,37 @@ impl Default for Session {
 }
 
 impl Session {
+    /// The question a failed send asked: the last one in the transcript, while an error stands. Nothing
+    /// failed, nothing to send again.
+    pub fn failed_question(&self) -> Option<String> {
+        self.error.as_ref()?;
+        self.messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message.text.clone())
+    }
+
+    /// Take the failed attempt back out of the transcript: a send pushes the question and an empty answer
+    /// for it, so sending the same words again leaves one attempt in the log rather than two.
+    pub fn forget_failed(&mut self) {
+        self.error = None;
+        if self
+            .messages
+            .last()
+            .is_some_and(|last| last.role == Role::Assistant)
+        {
+            self.messages.pop();
+        }
+        if self
+            .messages
+            .last()
+            .is_some_and(|last| last.role == Role::User)
+        {
+            self.messages.pop();
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             messages: Vec::new(),
@@ -635,6 +666,9 @@ impl Chat {
     pub fn view(&self) -> AiView {
         let session = self.session();
         AiView {
+            focus: false,
+            hover: None,
+            hover_grow: 1.0,
             messages: session
                 .messages
                 .iter()

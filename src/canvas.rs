@@ -4013,6 +4013,18 @@ pub struct Overlay {
 
 /// One message of the AI panel as the frame draws it: which side it sits on, what it says, and whether
 /// it is still arriving.
+/// A control of the AI panel the pointer can be on. The input line asks for an I-beam; the others warm
+/// up under the pointer the way every other button on the interface does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiButton {
+    Input,
+    Send,
+    View,
+    Close,
+    /// The one that sends a failed request again, beside the question it failed to answer.
+    Retry,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AiMessageView {
     /// A user message sits on the right; the assistant's on the left.
@@ -4040,6 +4052,11 @@ pub struct AiView {
     pub grow: f32,
     /// The arrangement the diagram on the board was drawn with, as it is named to the reader.
     pub view: Option<&'static str>,
+    /// Whether the input line has the keyboard: an empty field shows its caret only while it does.
+    pub focus: bool,
+    /// Which control the pointer is on, and how far its wash has opened.
+    pub hover: Option<AiButton>,
+    pub hover_grow: f32,
 }
 
 impl Default for AiView {
@@ -4055,6 +4072,9 @@ impl Default for AiView {
             // A panel that has no animation of its own is settled at its full size.
             grow: 1.0,
             view: None,
+            focus: false,
+            hover: None,
+            hover_grow: 1.0,
         }
     }
 }

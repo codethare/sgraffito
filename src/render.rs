@@ -18,10 +18,11 @@ use wayland_client::protocol::wl_shm::Format;
 
 use crate::ai::burst_label;
 use crate::canvas::{
-    AiView, Backdrop, Board, GRID_SPACING, Handle, ItemId, LINEAR_MIDPOINT, LiveConnector,
-    NOTE_DATE_SIZE, NOTE_RADIUS, Note, Overlay, Palette, Rect, SELECT_HANDLE, SELECT_ROTATE_GAP,
-    Shape, ShapeKind, Stroke, TextItem, TextOverlay, Tool, Toolbar, ToolbarAction, View, note_ink,
-    parse_hex, rect_of, rotate_handle, selected_linear, selection_frame_with,
+    AiButton, AiView, Backdrop, Board, GRID_SPACING, Handle, ItemId, LINEAR_MIDPOINT,
+    LiveConnector, NOTE_DATE_SIZE, NOTE_RADIUS, Note, Overlay, Palette, Rect, SELECT_HANDLE,
+    SELECT_ROTATE_GAP, Shape, ShapeKind, Stroke, TextItem, TextOverlay, Tool, Toolbar,
+    ToolbarAction, View, note_ink, parse_hex, rect_of, rotate_handle, selected_linear,
+    selection_frame_with,
 };
 use crate::config;
 use crate::config::{CardPosition, ToolbarPosition};
@@ -2438,6 +2439,21 @@ impl Renderer {
             );
             self.draw_text(pixmap, &status, screen, None, None, None);
         }
+        // A button under the pointer wears a wash that opens on the same spring the rail's blocks use.
+        let wash = |pixmap: &mut PixmapMut, rect: Rect, hovered: bool| {
+            if !hovered {
+                return;
+            }
+            let mut fill = parse_hex(TOOLBAR_HOVER_FILL);
+            fill[3] = (fill[3] as f32 * view.hover_grow.clamp(0.0, 1.0)) as u8;
+            round_rect(
+                pixmap,
+                screen.ui_rect(rect),
+                TOOLBAR_RADIUS * scale,
+                fill,
+                None,
+            );
+        };
         // The view control: a small plate with its word, beside the way out.
         round_rect(
             pixmap,
@@ -2446,6 +2462,7 @@ impl Renderer {
             parse_hex(AI_BUTTON_MUTED),
             None,
         );
+        wash(pixmap, layout.view, view.hover == Some(AiButton::View));
         let word = self.measure_text("view", AI_STATUS_SIZE, None).0;
         let control = toolbar_text(
             layout.view.x + (layout.view.w - word) / 2.0,
@@ -2456,6 +2473,7 @@ impl Renderer {
             "view",
         );
         self.draw_text(pixmap, &control, screen, None, None, None);
+        wash(pixmap, layout.close, view.hover == Some(AiButton::Close));
         let glyph = self.measure_text("\u{00d7}", AI_CLOSE_SIZE, None).0;
         let close = toolbar_text(
             layout.close.x + (layout.close.w - glyph) / 2.0,
@@ -2532,6 +2550,27 @@ impl Renderer {
                 );
                 self.store_ai_layout(index, &display, wrap, scale, prepared);
             }
+        }
+        // A failed question gets the one control that answers it: the same words, sent again.
+        if let Some(rect) = self.ai_retry_rect(view, layout) {
+            round_rect(
+                pixmap,
+                screen.ui_rect(rect),
+                AI_BUBBLE_RADIUS * scale,
+                parse_hex(AI_BUTTON_MUTED),
+                None,
+            );
+            wash(pixmap, rect, view.hover == Some(AiButton::Retry));
+            let glyph = self.measure_text("\u{21bb}", AI_STATUS_SIZE, None).0;
+            let item = toolbar_text(
+                rect.x + (rect.w - glyph) / 2.0,
+                rect.y,
+                rect.h,
+                AI_STATUS_SIZE,
+                TOOLBAR_FOREGROUND,
+                "\u{21bb}",
+            );
+            self.draw_text(pixmap, &item, screen, None, None, None);
         }
         if let Some(error) = &view.error {
             let item = TextItem {
@@ -2644,7 +2683,7 @@ impl Renderer {
             link: None,
             container: None,
         };
-        if view.input.text.is_empty() && view.preedit.is_empty() {
+        if view.input.text.is_empty() && view.preedit.is_empty() && !view.focus {
             let placeholder = TextItem {
                 text: "Ask for a mind map\u{2026}".to_string(),
                 color: AI_MUTED.to_string(),
@@ -2700,6 +2739,60 @@ impl Renderer {
             label,
         );
         self.draw_text(pixmap, &button, screen, None, None, None);
+        wash(pixmap, layout.send, view.hover == Some(AiButton::Send));
+    }
+
+    /// The box of the retry that stands beside a failed question, if the panel shows one. One walk of the
+    /// transcript serves both the drawing and the press, so what is drawn is what is hit, and a bubble
+    /// scrolled out of the window has no control to aim at.
+    pub fn ai_retry_rect(&mut self, view: &AiView, layout: &AiPanelLayout) -> Option<Rect> {
+        view.error.as_ref()?;
+        let wrap = ai_bubble_wrap(layout.log.w);
+        let mut y = layout.log.y + AI_LOG_INSET - view.scroll;
+        let mut question: Option<Rect> = None;
+        for (index, message) in view.messages.iter().enumerate() {
+            let mut display = message.text.clone();
+            if message.streaming {
+                display.push('\u{258d}');
+            }
+            let (natural, text_h) = self.ai_measure(index, &display, wrap);
+            let bubble_w = natural.min(wrap) + 2.0 * AI_BUBBLE_PAD;
+            let bubble = Rect {
+                x: if message.user {
+                    layout.log.x + layout.log.w - bubble_w
+                } else {
+                    layout.log.x
+                },
+                y,
+                w: bubble_w,
+                h: text_h + 2.0 * AI_BUBBLE_PAD,
+            };
+            y += bubble.h + AI_MESSAGE_GAP;
+            if message.user {
+                question = Some(bubble);
+            }
+        }
+        let bubble = question?;
+        let side = AI_TITLE_SIZE + AI_BUBBLE_PAD;
+        let box_ = Rect {
+            x: (bubble.x - AI_BUBBLE_PAD - side).max(layout.log.x),
+            y: bubble.y + bubble.h - side,
+            w: side,
+            h: side,
+        };
+        (box_.y >= layout.log.y && box_.y + box_.h <= layout.log.y + layout.log.h).then_some(box_)
+    }
+
+    /// Which control of the panel a pointer position is on, if any.
+    pub fn ai_button_at(
+        &mut self,
+        view: &AiView,
+        layout: &AiPanelLayout,
+        x: f32,
+        y: f32,
+    ) -> Option<AiButton> {
+        let retry = self.ai_retry_rect(view, layout);
+        ai_button_in(layout, retry, x, y)
     }
 
     /// Draw the committed document into `pixmap`: the raster build, and the fallback for a frame
@@ -4747,6 +4840,20 @@ impl Renderer {
             None => Cow::Borrowed(committed),
         };
         if display.is_empty() {
+            // An empty field still shows where the caret is: a box with no caret reads as a box that
+            // cannot take text, which is what a clicked AI input line looked like.
+            if edit.is_some() {
+                let c = parse_hex(&item.color);
+                let origin = screen.point([item.x, item.y]);
+                fill(
+                    pixmap,
+                    origin[0],
+                    origin[1],
+                    screen.ui(CURSOR_WIDTH),
+                    screen.len(item.size),
+                    Color::rgba(c[0], c[1], c[2], c[3]),
+                );
+            }
             return;
         }
         let mut prepared = self.prepare_text(display.as_ref(), item, screen, wrap);
@@ -5683,6 +5790,33 @@ pub struct AiPanelLayout {
     pub view: Rect,
     pub send: Rect,
     pub scrollbar: Rect,
+}
+
+/// The control of the panel at a point, given its layout and the retry's box (drawn only while a send
+/// failed). Pure, so the mapping a pointer takes is testable without a renderer.
+pub fn ai_button_in(
+    layout: &AiPanelLayout,
+    retry: Option<Rect>,
+    x: f32,
+    y: f32,
+) -> Option<AiButton> {
+    if !layout.panel.contains(x, y) {
+        return None;
+    }
+    for (rect, button) in [
+        (layout.close, AiButton::Close),
+        (layout.view, AiButton::View),
+        (layout.send, AiButton::Send),
+        (layout.input, AiButton::Input),
+    ] {
+        if rect.contains(x, y) {
+            return Some(button);
+        }
+    }
+    if retry.is_some_and(|rect| rect.contains(x, y)) {
+        return Some(AiButton::Retry);
+    }
+    None
 }
 
 /// The panel's margin from the output's edges and from the rail, in logical pixels.
@@ -10208,6 +10342,41 @@ mod tests {
         let rows = board_rows(&rail, 6);
         assert_eq!(row_label(&rail, &rows[0]), "shed");
         assert_eq!(row_label(&rail, rows.last().unwrap()), "new board");
+    }
+
+    /// The panel's controls are told apart by where they are drawn, and the retry counts only while a
+    /// failure is showing. This is the mapping the pointer takes: an I-beam over the field, a warm-up over
+    /// every button.
+    #[test]
+    fn the_panel_tells_its_controls_apart_by_where_they_are() {
+        let surface = (900.0, 900.0);
+        let layout = ai_panel_layout(surface, None);
+        let at = |rect: Rect| (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        let (x, y) = at(layout.input);
+        assert_eq!(ai_button_in(&layout, None, x, y), Some(AiButton::Input));
+        let (x, y) = at(layout.send);
+        assert_eq!(ai_button_in(&layout, None, x, y), Some(AiButton::Send));
+        let (x, y) = at(layout.view);
+        assert_eq!(ai_button_in(&layout, None, x, y), Some(AiButton::View));
+        let (x, y) = at(layout.close);
+        assert_eq!(ai_button_in(&layout, None, x, y), Some(AiButton::Close));
+        // Off the card is nothing; over the transcript is the panel but no control.
+        assert_eq!(ai_button_in(&layout, None, 1.0, 1.0), None);
+        let (x, y) = at(layout.log);
+        assert_eq!(ai_button_in(&layout, None, x, y), None);
+        // The retry is a control only where it is drawn.
+        let retry = Rect {
+            x: layout.log.x,
+            y: layout.log.y,
+            w: 20.0,
+            h: 20.0,
+        };
+        let (x, y) = at(retry);
+        assert_eq!(ai_button_in(&layout, None, x, y), None);
+        assert_eq!(
+            ai_button_in(&layout, Some(retry), x, y),
+            Some(AiButton::Retry)
+        );
     }
 
     /// The search lives in the drawer, beside `link text to board`, and states the key that opens it.

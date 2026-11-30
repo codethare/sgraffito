@@ -1251,6 +1251,15 @@ impl App {
                     self.cycle_ai_view();
                     return;
                 }
+                if let Some(view) = self.outputs.get(key).and_then(|out| out.overlay.ai.clone())
+                    && self
+                        .renderer
+                        .ai_retry_rect(&view, &layout)
+                        .is_some_and(|rect| rect.contains(x, y))
+                {
+                    self.retry_ai();
+                    return;
+                }
                 if layout.input.contains(x, y) {
                     self.ai.focus = true;
                     let session = self.ai.session_mut();
@@ -1404,6 +1413,18 @@ impl App {
     fn pointer_motion(&mut self, key: &u32, x: f32, y: f32) {
         if self.ai.pointer_captured {
             return;
+        }
+        // The panel's controls say what they are: the input line takes an I-beam, and every button warms
+        // up under the pointer. The hit test and the drawing share one layout and one retry box.
+        if self.ai.open && self.ai.output == Some(*key) {
+            let panel = self
+                .output_size(*key)
+                .zip(self.outputs.get(key).and_then(|out| out.overlay.ai.clone()));
+            if let Some((size, view)) = panel {
+                let layout = crate::render::ai_panel_layout(size, None);
+                let over = self.renderer.ai_button_at(&view, &layout, x, y);
+                self.hover_ai(over);
+            }
         }
         if self.mode != Mode::Edit {
             return;
