@@ -2027,10 +2027,9 @@ impl App {
             self.cancel_ai("the AI panel has no screen");
             return;
         };
-        let Some((size, toolbar, view, board)) = self.outputs.get(&key).map(|out| {
+        let Some((size, view, board)) = self.outputs.get(&key).map(|out| {
             (
                 (out.width as f32, out.height as f32),
-                out.overlay.toolbar.clone(),
                 out.view,
                 out.board().to_string(),
             )
@@ -2047,12 +2046,11 @@ impl App {
             // this conversation does not belong to.
             self.follow_board(&board);
         }
-        // The diagram goes where the panel is not: the strip the panel leaves, at the middle of the
-        // output's height, in canvas coordinates. Its arrangement decides where in that room it grows.
-        let layout = crate::render::ai_panel_layout(size, toolbar.as_ref());
-        let strip = [(layout.panel.x - 24.0).max(48.0), size.1 * 0.5];
-        let anchor = view.to_canvas([48.0, strip[1]]);
-        let room = (strip[0] - 48.0).max(0.0) / view.zoom;
+        // The answer goes to the middle of the screen it was asked on, in canvas coordinates: a board has
+        // no middle, and a map placed from a corner rule was never where the reader was looking. The room
+        // it may grow into is the half of the screen to the right of that point.
+        let anchor = view.to_canvas([size.0 / 2.0, size.1 / 2.0]);
+        let room = (size.0 / 2.0 - 24.0).max(48.0) / view.zoom;
         let colors = &crate::config::current().colors;
         let color = colors
             .get(self.color_idx)
