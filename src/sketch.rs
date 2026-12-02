@@ -20,14 +20,19 @@ pub const SKETCH_WEIGHT: f32 = 0.5;
 /// The cap on the wander, so a very heavy pen is rough rather than scribbled over.
 pub const SKETCH_OFFSET_MAX: f32 = 6.0;
 
-/// The cap on how far a straight edge bows away from the line between its endpoints, in canvas pixels.
-pub const SKETCH_BOW_MAX: f32 = 6.0;
+/// The cap on how far a straight edge bows away from the line between its ends, in canvas pixels. The bow
+/// is the mark's middle opening out: a map's edges run hundreds of pixels, and at the wander of a short
+/// line they bowed like a slack rope.
+pub const SKETCH_BOW_MAX: f32 = 4.0;
 
-/// Rough.js's divisor for the bow: a longer edge bows further, up to the cap above.
-pub const SKETCH_BOW_DIVISOR: f32 = 200.0;
+/// The divisor for that bow: a longer edge bows further, up to the cap above. It is high enough that the
+/// cap is what shapes the long edges a mind map is built from, and the divisor still shapes a short one.
+pub const SKETCH_BOW_DIVISOR: f32 = 400.0;
 
-/// How far the second trace is displaced relative to the first: half as much, so the two ends differ and
-/// the two traces cross in the middle. Rough.js's `_doubleLine` does the same.
+/// How far the second trace moves relative to the first: half as much, which is what keeps the mark two
+/// strokes through its middle. The traces are pinned to the geometry at both ends instead of forking
+/// there, so the hand goes over an attachment once and only the middle opens. A forked end left a stub
+/// of the edge hanging off the shape it touched.
 pub const SKETCH_SECOND_PASS: f32 = 0.5;
 
 /// How far a closed loop's centre may drift from the oval's, as a fraction of the wander.
@@ -73,38 +78,63 @@ pub enum Seg {
 
 /// The two traces of a straight edge between two points. Each trace is one cubic whose control points
 /// carry the bow and the wander, so a trace is one command rather than a sampled chain.
+///
+/// Both traces start and end exactly on the edge's own ends: an edge meets a shape at its ends, and
+/// the pen is over that attachment once. Only the control points wander, so the two traces part in the
+/// middle — the hand going over the same edge twice — and meet again at both ends.
 pub fn line(from: [f32; 2], to: [f32; 2], width: f32, seed: u64) -> Vec<Seg> {
+    trace(from, to, width, seed, 0.0, 0.0)
+}
+
+/// The same two traces with the ends left loose, which is what a closed shape's sides want. An edge
+/// between two shapes passes zeros: its ends are pinned to what it touches, so the pen goes over the
+/// attachment once. A closed shape's side is not an attachment — its ends meet the neighbouring sides at
+/// a corner, and the pen does not stop on a corner: the two ends come out a wander apart, so the sides
+/// cross there instead of meeting at a point.
+///
+/// * `loose` is the share of the wander the ends themselves take; the control points always wander.
+/// * `spread` displaces the two traces to opposite sides of the chord, so a side reads as two strokes
+///   rather than one thick one. It is a share of the same wander, so a closed shape's ink stays inside
+///   the slack the paint box reserves.
+fn trace(from: [f32; 2], to: [f32; 2], width: f32, seed: u64, loose: f32, spread: f32) -> Vec<Seg> {
     let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
     let len = (dx * dx + dy * dy).sqrt();
     if len <= f32::EPSILON {
         return Vec::new();
     }
     let offset = wander(width, len);
-    let bow = (offset * len / SKETCH_BOW_DIVISOR).min(SKETCH_BOW_MAX);
+    let bow = bow(offset, len);
     // Both traces bow to the same side: a hand that goes over a line twice bulges it the same way, and
     // the side is taken from the seed rather than from the stream so it does not depend on draw order.
     let side = if seed & BOW_SIDE_BIT == 0 { -1.0 } else { 1.0 };
     let (nx, ny) = (-dy / len * side, dx / len * side);
     let mut segs = Vec::with_capacity(4);
     for pass in 0..2u64 {
-        // The second trace is displaced by half as much, which is Rough.js's `_doubleLine`: two ends
-        // that differ, and a middle where the two cross.
+        // The second trace moves half as much, so the two are not one line drawn thick.
         let amount = if pass == 0 {
             offset
         } else {
             offset * SKETCH_SECOND_PASS
         };
         let mut rng = Rng::new(seed ^ PASS_SALT[pass as usize]);
+        let shift = if pass == 0 { spread } else { -spread };
         let control = |frac: f32, rng: &mut Rng| {
             [
-                from[0] + dx * frac + nx * bow + rng.bipolar(amount),
-                from[1] + dy * frac + ny * bow + rng.bipolar(amount),
+                from[0] + dx * frac + nx * (bow + shift) + rng.bipolar(amount),
+                from[1] + dy * frac + ny * (bow + shift) + rng.bipolar(amount),
             ]
         };
-        let start = [from[0] + rng.bipolar(amount), from[1] + rng.bipolar(amount)];
         let first = control(SKETCH_CONTROL[0], &mut rng);
         let second = control(SKETCH_CONTROL[1], &mut rng);
-        let end = [to[0] + rng.bipolar(amount), to[1] + rng.bipolar(amount)];
+        let end_amount = amount * loose;
+        let start = [
+            from[0] + nx * shift + rng.bipolar(end_amount),
+            from[1] + ny * shift + rng.bipolar(end_amount),
+        ];
+        let end = [
+            to[0] + nx * shift + rng.bipolar(end_amount),
+            to[1] + ny * shift + rng.bipolar(end_amount),
+        ];
         segs.push(Seg::Move(start));
         segs.push(Seg::Cubic(first, second, end));
     }
@@ -207,17 +237,26 @@ pub fn closed(corners: &[[f32; 2]], width: f32, seed: u64) -> Vec<Seg> {
         .take(corners.len())
         .enumerate()
     {
-        segs.extend(line(
+        let len = (to[0] - from[0]).hypot(to[1] - from[1]);
+        let loose = wander(width, len);
+        segs.extend(trace(
             *from,
             *to,
             width,
             seed ^ EDGE_SALT.wrapping_mul(index as u64 + 1),
+            1.0,
+            loose * CLOSED_SPREAD,
         ));
     }
     segs
 }
 
 const EDGE_SALT: u64 = 0x2545_f491_4f6c_dd1d;
+
+/// How far the two traces of a closed shape's side are displaced to either side of it, as a share of the
+/// wander: the side reads as two strokes rather than one thick one. An edge between two shapes is not
+/// displaced — its two traces meet at both ends.
+const CLOSED_SPREAD: f32 = 0.5;
 
 /// A closed loop around a centre, traced twice. The loop is sampled at `SKETCH_OVAL_STEPS` points whose
 /// radius wanders with two harmonics of the angle and whose centre drifts a little, then joined through
@@ -448,6 +487,12 @@ fn wander(width: f32, len: f32) -> f32 {
     }
 }
 
+/// How far a straight edge's middle bows away from the chord between its ends: a longer edge bows
+/// further, up to the cap, so the mark stays a line rather than a slack rope.
+fn bow(offset: f32, len: f32) -> f32 {
+    (offset * len / SKETCH_BOW_DIVISOR).min(SKETCH_BOW_MAX)
+}
+
 /// The seed a mark is drawn from: the element's kind, colour and width, and the single anchor it was
 /// started from — the first sample of a stroke, the `from` point of a shape. Not the whole geometry,
 /// because a stroke gains a sample per motion event and the mark must not re-roll under the hand.
@@ -672,6 +717,82 @@ mod tests {
         let light = line_reach(FROM, TO, 1.0);
         let heavy = line_reach(FROM, TO, 24.0);
         assert!(heavy > light, "heavy {heavy} light {light}");
+    }
+
+    /// Every trace of a line as the pair it runs between: the `Move` it starts at and the end of the
+    /// command that closes it.
+    fn trace_ends(segs: &[Seg]) -> Vec<([f32; 2], [f32; 2])> {
+        let mut out = Vec::new();
+        let mut start = None;
+        for seg in segs {
+            match *seg {
+                Seg::Move(p) => start = Some(p),
+                Seg::Cubic(_, _, p) | Seg::Quad(_, p) | Seg::Line(p) => {
+                    if let Some(from) = start.take() {
+                        out.push((from, p));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_two_traces_of_a_line_meet_at_both_ends() {
+        // An edge's ends are where it touches what it connects, and the pen is over there once: two
+        // traces that end a wander's width apart leave a forked stub on the shape they meet.
+        for seed in [7u64, 0x1234_5678, u64::MAX / 3] {
+            let ends = trace_ends(&line(FROM, TO, WIDTH, seed));
+            assert_eq!(ends.len(), 2, "seed {seed}: a mark is traced twice");
+            for (start, end) in ends {
+                assert_eq!(start, FROM, "seed {seed}: a trace started off the end");
+                assert_eq!(end, TO, "seed {seed}: a trace ended off the end");
+            }
+        }
+    }
+
+    #[test]
+    fn the_two_traces_of_a_line_still_part_in_the_middle() {
+        // The ends being pinned must not flatten the double trace into one line: what is left is the
+        // hand going over the same edge twice, which the eye reads as two strokes in the middle.
+        let segs = line(FROM, TO, WIDTH, seed_for(0, "#e01b24", WIDTH, FROM));
+        let mut middles = Vec::new();
+        let mut from = None;
+        for seg in &segs {
+            match *seg {
+                Seg::Move(p) => from = Some(p),
+                Seg::Cubic(one, two, end) => {
+                    let start = from.take().expect("a cubic before its move");
+                    let at = lerp2(
+                        lerp2(lerp2(start, one, 0.5), lerp2(one, two, 0.5), 0.5),
+                        lerp2(lerp2(one, two, 0.5), lerp2(two, end, 0.5), 0.5),
+                        0.5,
+                    );
+                    middles.push(at);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(middles.len(), 2, "a mark is traced twice");
+        let apart = (middles[0][0] - middles[1][0]).hypot(middles[0][1] - middles[1][1]);
+        assert!(apart > 0.5, "the two traces run as one line: {apart}");
+    }
+
+    #[test]
+    fn a_long_edge_bows_no_further_than_its_cap() {
+        let heavy = |len: f32| bow(wander(24.0, len), len);
+        for len in [200.0f32, 800.0, 4000.0, 40_000.0] {
+            let bowed = heavy(len);
+            assert!(
+                bowed <= SKETCH_BOW_MAX,
+                "a {len} px edge bowed {bowed} past the declared cap"
+            );
+            assert!(bowed <= 4.0, "a {len} px edge bowed {bowed}");
+        }
+        assert!(
+            heavy(200.0) < SKETCH_BOW_MAX,
+            "the cap already holds at 200 px, so the divisor no longer shapes a short edge's bow"
+        );
     }
 
     #[test]
