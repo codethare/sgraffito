@@ -6038,6 +6038,42 @@ pub fn toolbar_bounds(toolbar: &Toolbar, width: f32, height: f32) -> Rect {
     toolbar_bounds_at(config::current().toolbar, toolbar, width, height)
 }
 
+/// The strip the rail's own icons stand in, on the configured edge, with no drawer open: the part of the
+/// screen a placed diagram may not be drawn under. [`toolbar_bounds`] is the *damage* box and reaches over
+/// an open flyout, which is far too wide to reserve for a closed rail.
+pub fn rail_strip(width: f32, height: f32) -> Rect {
+    // The plate's thickness across the rail, and its inset from the edge it is docked to. Both are fixed
+    // by the block metrics, not by which rows fit: a rail is one block wide however long it is.
+    let across = TOOLBAR_BLOCK + 2.0 * (TOOLBAR_PAD + TOOLBAR_HAIRLINE);
+    let inset = TOOLBAR_MARGIN - TOOLBAR_HAIRLINE;
+    match config::current().toolbar {
+        ToolbarPosition::Left => Rect {
+            x: inset,
+            y: 0.0,
+            w: across.min(width),
+            h: height,
+        },
+        ToolbarPosition::Right => Rect {
+            x: (width - inset - across).max(0.0),
+            y: 0.0,
+            w: across.min(width),
+            h: height,
+        },
+        ToolbarPosition::Top => Rect {
+            x: 0.0,
+            y: inset,
+            w: width,
+            h: across.min(height),
+        },
+        ToolbarPosition::Bottom => Rect {
+            x: 0.0,
+            y: (height - inset - across).max(0.0),
+            w: width,
+            h: across.min(height),
+        },
+    }
+}
+
 /// The damage box for a rail docked to `position`. The public [`toolbar_bounds`] uses the
 /// configured edge; this is the one the edge tests drive directly.
 pub fn toolbar_bounds_at(
@@ -6994,9 +7030,24 @@ fn sketch_path(segs: &[Seg], screen: Screen) -> Option<tiny_skia::Path> {
     pb.finish()
 }
 
+/// The corner radius a rounded rectangle is drawn with: a full stadium at roundness kind `3`, and
+/// otherwise a quarter of the short side, clamped so a small box still shows a corner and a large one
+/// does not balloon.
+fn rounded_rect_radius(box_: Rect, roundness: u8) -> f32 {
+    let short = box_.w.min(box_.h);
+    if roundness == 3 {
+        short / 2.0
+    } else {
+        (short * 0.25).clamp(4.0, 28.0)
+    }
+}
+
 /// The shape's body as hand-drawn commands, in canvas coordinates. An arrow adds the outline of its
 /// head, which is traced over the head's fill.
-fn sketched_shape(s: &Shape, seed: u64) -> Vec<Seg> {
+///
+/// Public so the tests can compare the trace two elements give their shared geometry; the renderer's
+/// own drawing path reaches it through `Renderer`.
+pub fn sketched_shape(s: &Shape, seed: u64) -> Vec<Seg> {
     let box_ = rect_of(s.from, s.to);
     let mut segs = match s.kind {
         ShapeKind::Circle => sketch::ellipse(
@@ -7005,16 +7056,22 @@ fn sketched_shape(s: &Shape, seed: u64) -> Vec<Seg> {
             s.width,
             seed,
         ),
-        ShapeKind::Rect => sketch::closed(
-            &[
-                [box_.x, box_.y],
-                [box_.x + box_.w, box_.y],
-                [box_.x + box_.w, box_.y + box_.h],
-                [box_.x, box_.y + box_.h],
-            ],
-            s.width,
-            seed,
-        ),
+        ShapeKind::Rect => match s.roundness {
+            Some(kind) if kind >= 2 => {
+                let radius = rounded_rect_radius(box_, kind);
+                sketch::outline(&sketch::rounded_rect_outline(box_, radius), s.width, seed)
+            }
+            _ => sketch::closed(
+                &[
+                    [box_.x, box_.y],
+                    [box_.x + box_.w, box_.y],
+                    [box_.x + box_.w, box_.y + box_.h],
+                    [box_.x, box_.y + box_.h],
+                ],
+                s.width,
+                seed,
+            ),
+        },
         ShapeKind::Diamond => {
             let (cx, cy) = (box_.x + box_.w / 2.0, box_.y + box_.h / 2.0);
             sketch::closed(
@@ -7034,10 +7091,11 @@ fn sketched_shape(s: &Shape, seed: u64) -> Vec<Seg> {
                 sketch::rounded_line(&vertices, s.width, seed)
             } else {
                 let mut segs = Vec::new();
-                for (index, pair) in vertices.windows(2).enumerate() {
-                    // A different salt per segment keeps a bend from looking like two copies of the
-                    // same bow, while the first segment still sits under the hand that drew it.
-                    let segment_seed = seed ^ (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                for pair in vertices.windows(2) {
+                    // The seed comes from the segment's own endpoints, not its index: two elements
+                    // that share a sub-segment then draw the identical wobble there and read as one
+                    // line, while distinct segments still get distinct marks.
+                    let segment_seed = sketch::segment_seed(pair[0], pair[1]);
                     segs.extend(sketch::line(pair[0], pair[1], s.width, segment_seed));
                 }
                 segs
@@ -7196,7 +7254,16 @@ fn closed_shape_path(s: &Shape, screen: Screen) -> Option<tiny_skia::Path> {
     let mut pb = PathBuilder::new();
     match s.kind {
         ShapeKind::Circle => pb.push_oval(rect),
-        ShapeKind::Rect => pb.push_rect(rect),
+        ShapeKind::Rect => match s.roundness {
+            // The fill must reach the same rounded corners the outline is traced around, so it is the
+            // exact rounded rectangle, built at the same radius and then turned with the path.
+            Some(kind) if kind >= 2 => {
+                let canvas = rect_of(s.from, s.to);
+                let radius = screen.len(rounded_rect_radius(canvas, kind));
+                push_rounded_rect_path(&mut pb, box_, radius);
+            }
+            _ => pb.push_rect(rect),
+        },
         _ => {
             let (cx, cy) = (box_.x + box_.w / 2.0, box_.y + box_.h / 2.0);
             pb.move_to(cx, box_.y);
@@ -7217,6 +7284,25 @@ fn closed_shape_path(s: &Shape, screen: Screen) -> Option<tiny_skia::Path> {
     } else {
         Some(path)
     }
+}
+
+/// A rounded rectangle as four cubic quarter arcs (the `KAPPA` approximation of a circle), in device
+/// pixels. The radius is clamped to half the short side so a small box cannot invert its corners.
+fn push_rounded_rect_path(pb: &mut PathBuilder, box_: Rect, radius: f32) {
+    const KAPPA: f32 = 0.552_284_8;
+    let (x, y, w, h) = (box_.x, box_.y, box_.w, box_.h);
+    let r = radius.max(0.0).min(w.min(h) / 2.0);
+    let k = KAPPA * r;
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
 }
 
 /// The exact outline of a shape: today's geometry, unchanged, for the rail's icons and for anything

@@ -2046,11 +2046,19 @@ impl App {
             // this conversation does not belong to.
             self.follow_board(&board);
         }
-        // The answer goes to the middle of the screen it was asked on, in canvas coordinates: a board has
-        // no middle, and a map placed from a corner rule was never where the reader was looking. The room
-        // it may grow into is the half of the screen to the right of that point.
-        let anchor = view.to_canvas([size.0 / 2.0, size.1 / 2.0]);
-        let room = (size.0 / 2.0 - 24.0).max(48.0) / view.zoom;
+        // The answer goes to the middle of the part of the screen the panel leaves free, in canvas
+        // coordinates: a board has no middle, and the middle of the whole screen is half under the panel.
+        // The room it may grow into is that free area's half, so a map is never widened under the card.
+        let (anchor, room) = match self.ai_place_area(key) {
+            Some((area, _zoom)) => (
+                [area.x + area.w / 2.0, area.y + area.h / 2.0],
+                (area.w / 2.0).max(48.0),
+            ),
+            None => (
+                view.to_canvas([size.0 / 2.0, size.1 / 2.0]),
+                (size.0 / 2.0 - 24.0).max(48.0) / view.zoom,
+            ),
+        };
         let colors = &crate::config::current().colors;
         let color = colors
             .get(self.color_idx)
@@ -2263,10 +2271,14 @@ impl App {
             ));
         }
         let answer_len = text.len();
+        let (board, place) = match self.ai.output {
+            Some(key) => self.settle_ai_place(key, choice.board, choice.place, &taken),
+            None => (choice.board, choice.place),
+        };
         let session = self.ai.session_mut();
-        session.preview = Some(choice.board);
+        session.preview = Some(board);
         session.view = Some(choice.kind);
-        session.place = choice.place;
+        session.place = place;
         session.last_preview = Instant::now();
         session.preview_len = answer_len;
         self.refresh_ai();
@@ -2276,9 +2288,9 @@ impl App {
     /// it sent is still in the transcript, so the switch is the same parse and layout as the first draw,
     /// committed over the diagram that stands there now, as one undo step.
     pub(crate) fn cycle_ai_view(&mut self) -> bool {
-        if self.ai.output.is_none() {
+        let Some(key) = self.ai.output else {
             return false;
-        }
+        };
         let board_name = self.ai.board().to_string();
         let tree = self
             .ai
@@ -2330,6 +2342,7 @@ impl App {
             &mut |text, size, wrap| renderer.measure_text(text, size, wrap),
         );
         let (board, place) = crate::ai::free_place(board, &taken, limit, preferred);
+        let (board, place) = self.settle_ai_place(key, board, place, &taken);
         {
             let session = self.ai.session_mut();
             session.preview = Some(board);
@@ -2345,6 +2358,167 @@ impl App {
         self.refresh_ai();
         self.dirty = true;
         true
+    }
+
+    /// The smallest scale an oversized answer is fitted to; past it the smallest tier is unreadable and
+    /// the reader pans the rest.
+    const AI_ANSWER_ZOOM_MIN: f32 = 0.4;
+
+    /// The part of `key`'s screen an answer may use, in canvas units: the surface minus the AI panel,
+    /// trimmed by a hairline of breathing room. The panel is a strip on one side of the rail, so the free
+    /// area is the rest of the screen — and a map centred in the whole screen is half under the card.
+    fn ai_place_area(&self, key: u32) -> Option<(Rect, f32)> {
+        let view = self.outputs.get(&key)?.view;
+        let free = self.ai_free_screen(key)?;
+        let a = view.to_canvas([free.x, free.y]);
+        let b = view.to_canvas([free.x + free.w, free.y + free.h]);
+        Some((
+            Rect {
+                x: a[0].min(b[0]),
+                y: a[1].min(b[1]),
+                w: (a[0] - b[0]).abs(),
+                h: (a[1] - b[1]).abs(),
+            },
+            view.zoom,
+        ))
+    }
+
+    /// The free part of `key`'s screen in screen pixels: the surface minus the panel's card and minus the
+    /// rail's icons. This is the area an answer is centred in and kept inside of.
+    fn ai_free_screen(&self, key: u32) -> Option<Rect> {
+        let (size, toolbar) = self.outputs.get(&key).map(|out| {
+            (
+                (out.width as f32, out.height as f32),
+                out.overlay.toolbar.clone(),
+            )
+        })?;
+        let panel = crate::render::ai_panel_layout(size, toolbar.as_ref()).panel;
+        // The rail is the other thing the answer may not go under: a map placed at the surface's edge
+        // starts behind the icons, which is what "pasted against the bezel" looked like.
+        // The rail's icons, not its damage box: a closed rail is one strip wide, and an open flyout's
+        // reach is not room the answer needs to keep clear of.
+        let rail = crate::render::rail_strip(size.0, size.1);
+        let gap = 12.0;
+        let (w, h) = size;
+        let mut free = if panel.x + panel.w / 2.0 > w / 2.0 {
+            Rect {
+                x: gap,
+                y: gap,
+                w: (panel.x - 2.0 * gap).max(120.0),
+                h: (h - 2.0 * gap).max(120.0),
+            }
+        } else {
+            let left = panel.x + panel.w + gap;
+            Rect {
+                x: left,
+                y: gap,
+                w: (w - left - gap).max(120.0),
+                h: (h - 2.0 * gap).max(120.0),
+            }
+        };
+        if rail.w > 0.0 && rail.h > 0.0 {
+            // Which side it is on is its shape, not its first coordinate: a left rail starts at (0, 0) too.
+            if rail.w < rail.h {
+                // A vertical rail: the answer starts to the right of its icons, wherever they are inset.
+                let right = rail.x + rail.w + gap;
+                if right > free.x && right < free.x + free.w - 120.0 {
+                    free.w -= right - free.x;
+                    free.x = right;
+                }
+            } else {
+                let bottom = rail.y + rail.h + gap;
+                if bottom > free.y && bottom < free.y + free.h - 120.0 {
+                    free.h -= bottom - free.y;
+                    free.y = bottom;
+                }
+            }
+        }
+        Some(free)
+    }
+
+    /// An answer bigger than the free area has nowhere to stand inside it: the view fits it instead of
+    /// leaving half of it under the card and half off the edge. The canvas is unbounded, and the reader
+    /// asked for this diagram — a wide fishbone or a seven-cell table is meant to be read whole.
+    fn centre_ai_answer(&mut self, key: u32, box_: Rect) {
+        let (Some(free), Some((area, _zoom))) = (self.ai_free_screen(key), self.ai_place_area(key))
+        else {
+            return;
+        };
+        if box_.w <= area.w && box_.h <= area.h {
+            return;
+        }
+        let Some(view) = self.outputs.get(&key).map(|out| out.view) else {
+            return;
+        };
+        // Zoom out to fit, as a diagram inserted into a canvas is fitted rather than dropped in at
+        // whatever scale the canvas happens to be at. Never below four tenths: past that the smallest
+        // tier is unreadable, and the reader can pan the rest.
+        let zoom = (free.w / box_.w)
+            .min(free.h / box_.h)
+            .min(view.zoom)
+            .max(Self::AI_ANSWER_ZOOM_MIN);
+        let centre = [box_.x + box_.w / 2.0, box_.y + box_.h / 2.0];
+        let target = [free.x + free.w / 2.0, free.y + free.h / 2.0];
+        let offset = [target[0] - centre[0] * zoom, target[1] - centre[1] * zoom];
+        self.view_changed(key, |view| {
+            view.zoom = zoom;
+            view.offset = offset;
+        });
+    }
+
+    /// Where an answer stands once it is laid out: centred in that free area where the spot is clear,
+    /// inside it otherwise, and on the grid when one is shown. Only the placement moves — every vertex
+    /// keeps the relation the layout gave it, so the spacing rules still hold.
+    fn settle_ai_place(
+        &self,
+        key: u32,
+        board: Board,
+        place: Option<[f32; 2]>,
+        taken: &[Rect],
+    ) -> (Board, Option<[f32; 2]>) {
+        let (Some((area, _zoom)), Some(box_)) = (self.ai_place_area(key), board.content_bounds())
+        else {
+            return (board, place);
+        };
+        let clamp = |value: f32, start: f32, extent: f32, room: f32| {
+            if extent <= room {
+                value.clamp(start, start + room - extent)
+            } else {
+                start
+            }
+        };
+        let centred = [
+            area.x + (area.w - box_.w) / 2.0,
+            area.y + (area.h - box_.h) / 2.0,
+        ];
+        let clear_at = |at: [f32; 2]| {
+            let probe = Rect {
+                x: at[0],
+                y: at[1],
+                w: box_.w,
+                h: box_.h,
+            };
+            !taken.iter().any(|other| other.intersects(probe))
+        };
+        let mut at = [
+            clamp(box_.x, area.x, box_.w, area.w),
+            clamp(box_.y, area.y, box_.h, area.h),
+        ];
+        if box_.w <= area.w && box_.h <= area.h {
+            // Centring is what a reader expects from an answer; the searched spot is only better where
+            // centring would land on something the board already holds.
+            for candidate in [centred, [centred[0], at[1]], [at[0], centred[1]]] {
+                if clear_at(candidate) {
+                    at = candidate;
+                    break;
+                }
+            }
+        }
+        if matches!(self.backdrop, Backdrop::Grid | Backdrop::Dots) {
+            let step = crate::canvas::GRID_SPACING;
+            at = [(at[0] / step).round() * step, (at[1] / step).round() * step];
+        }
+        (board.shifted(at[0] - box_.x, at[1] - box_.y), Some(at))
     }
 
     /// What the board already holds, as boxes an answer may not cover. Nothing this answer replaces is in
@@ -2504,6 +2678,9 @@ impl App {
             box_ = Some(box_.map_or(part, |box_| box_.union(part)));
         }
         self.undo.record(before, &self.doc);
+        if let (Some(key), Some(box_)) = (self.ai.output, box_) {
+            self.centre_ai_answer(key, box_);
+        }
         match (self.ai.output, box_) {
             (Some(key), Some(box_)) if self.outputs.contains_key(&key) => {
                 self.doc_changed_at(key, box_)

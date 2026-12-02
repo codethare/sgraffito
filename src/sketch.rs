@@ -287,6 +287,125 @@ fn midpoint(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]
 }
 
+/// How far apart consecutive outline samples are kept, in canvas pixels. A coarser polygon reads as
+/// corners rather than a hand-drawn curve once the trace jitters it.
+const OUTLINE_STEP: f32 = 12.0;
+
+/// A closed, densified outline traced as ONE continuous hand-drawn loop: every sample is jittered a
+/// little and the jittered samples are joined through their midpoints with quads (the same
+/// construction `ellipse` uses), twice, the second pass at `SKETCH_SECOND_PASS`.
+///
+/// The ring never leaves the hull of its control points, and every control point stays within
+/// `wander(width, size) * sqrt(2)` of the outline it came from, so the whole trace stays inside
+/// `SKETCH_SLACK` of the geometry — the bound the renderer's paint box reserves.
+pub fn outline(samples: &[[f32; 2]], width: f32, seed: u64) -> Vec<Seg> {
+    if samples.len() < 2 {
+        return Vec::new();
+    }
+    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+    for sample in samples {
+        min_x = min_x.min(sample[0]);
+        max_x = max_x.max(sample[0]);
+        min_y = min_y.min(sample[1]);
+        max_y = max_y.max(sample[1]);
+    }
+    let offset = wander(width, (max_x - min_x).max(max_y - min_y));
+    let mut segs = Vec::with_capacity(samples.len() * 2 + 2);
+    for pass in 0..2u64 {
+        let amount = if pass == 0 {
+            offset
+        } else {
+            offset * SKETCH_SECOND_PASS
+        };
+        let mut rng = Rng::new(seed ^ PASS_SALT[pass as usize]);
+        let jittered: Vec<[f32; 2]> = samples
+            .iter()
+            .map(|sample| {
+                [
+                    sample[0] + rng.bipolar(amount),
+                    sample[1] + rng.bipolar(amount),
+                ]
+            })
+            .collect();
+        segs.extend(ring(&jittered));
+    }
+    segs
+}
+
+/// The outline of a rectangle whose four corners are arcs of `radius`, walked clockwise from the end
+/// of the top-left arc. Straight runs and arcs are both sampled so consecutive samples are at most
+/// `OUTLINE_STEP` apart, and each arc's two tangent points are exact — a hand trace through these
+/// samples reads as a rounded curve instead of four straight edges with cut corners.
+pub fn rounded_rect_outline(box_: crate::canvas::Rect, radius: f32) -> Vec<[f32; 2]> {
+    let (x, y, w, h) = (box_.x, box_.y, box_.w, box_.h);
+    if w <= 0.0 || h <= 0.0 {
+        return Vec::new();
+    }
+    let r = radius.max(0.0).min(w.min(h) / 2.0);
+    let mut samples = Vec::new();
+    push_line(&mut samples, [x + r, y], [x + w - r, y]);
+    push_arc(
+        &mut samples,
+        [x + w - r, y + r],
+        r,
+        -std::f32::consts::FRAC_PI_2,
+        0.0,
+    );
+    push_line(&mut samples, [x + w, y + r], [x + w, y + h - r]);
+    push_arc(
+        &mut samples,
+        [x + w - r, y + h - r],
+        r,
+        0.0,
+        std::f32::consts::FRAC_PI_2,
+    );
+    push_line(&mut samples, [x + w - r, y + h], [x + r, y + h]);
+    push_arc(
+        &mut samples,
+        [x + r, y + h - r],
+        r,
+        std::f32::consts::FRAC_PI_2,
+        std::f32::consts::PI,
+    );
+    push_line(&mut samples, [x, y + h - r], [x, y + r]);
+    push_arc(
+        &mut samples,
+        [x + r, y + r],
+        r,
+        std::f32::consts::PI,
+        std::f32::consts::PI + std::f32::consts::FRAC_PI_2,
+    );
+    samples
+}
+
+/// Append the samples of a straight run, its start included and its end left to the next run so no
+/// vertex is repeated.
+fn push_line(samples: &mut Vec<[f32; 2]>, from: [f32; 2], to: [f32; 2]) {
+    let len = (to[0] - from[0]).hypot(to[1] - from[1]);
+    let steps = ((len / OUTLINE_STEP).ceil() as usize).max(1);
+    for step in 0..steps {
+        let t = step as f32 / steps as f32;
+        samples.push([
+            from[0] + (to[0] - from[0]) * t,
+            from[1] + (to[1] - from[1]) * t,
+        ]);
+    }
+}
+
+/// Append the samples of a circular arc, its start included and its end left to the next run.
+fn push_arc(samples: &mut Vec<[f32; 2]>, centre: [f32; 2], radius: f32, from: f32, to: f32) {
+    let len = radius * (to - from).abs();
+    let steps = ((len / OUTLINE_STEP).ceil() as usize).max(1);
+    for step in 0..steps {
+        let angle = from + (to - from) * step as f32 / steps as f32;
+        samples.push([
+            centre[0] + radius * angle.cos(),
+            centre[1] + radius * angle.sin(),
+        ]);
+    }
+}
+
 /// A freehand stroke as one smooth trace through the quad-through-midpoints construction. A stroke
 /// of fewer than two samples draws nothing here: a dot has no direction to smooth, so `render` keeps
 /// drawing it as an exact disc of the pen's own width.
@@ -347,6 +466,27 @@ pub fn seed_for(kind: u8, color: &str, width: f32, anchor: [f32; 2]) -> u64 {
     feed(&width.to_bits().to_le_bytes());
     feed(&anchor[0].to_bits().to_le_bytes());
     feed(&anchor[1].to_bits().to_le_bytes());
+    hash
+}
+
+/// The seed one straight segment of a polyline is drawn from: a hash of its two endpoints alone.
+/// Two elements that share a segment — a diagram's common trunk, say — therefore draw the identical
+/// wobble on it and it reads as one line, while every distinct segment still gets its own mark.
+pub fn segment_seed(from: [f32; 2], to: [f32; 2]) -> u64 {
+    // FNV-1a like `seed_for`, salted so a segment seed cannot collide with an element's anchor seed
+    // on the same two points.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(b"segment");
+    feed(&from[0].to_bits().to_le_bytes());
+    feed(&from[1].to_bits().to_le_bytes());
+    feed(&to[0].to_bits().to_le_bytes());
+    feed(&to[1].to_bits().to_le_bytes());
     hash
 }
 

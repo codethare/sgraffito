@@ -664,6 +664,18 @@ impl Board {
         self.shapes.push(shape);
     }
 
+    /// The box everything on this board covers — shapes, their labels, notes and strokes. It is what a
+    /// diagram is moved and centred by when it is placed onto a board.
+    pub fn content_bounds(&self) -> Option<Rect> {
+        self.shapes
+            .iter()
+            .map(Shape::bounds)
+            .chain(self.texts.iter().map(TextItem::paint_bounds))
+            .chain(self.notes.iter().map(Note::bounds))
+            .chain(self.strokes.iter().filter_map(Stroke::bounds))
+            .reduce(Rect::union)
+    }
+
     /// The shape a bound text names by its stable id.
     pub fn shape_index_by_id(&self, id: u64) -> Option<usize> {
         self.shapes.iter().position(|shape| shape.id == id)

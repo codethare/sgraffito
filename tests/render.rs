@@ -6,8 +6,9 @@ use sgraffito::canvas::{
 use sgraffito::render::{
     DAMAGE_SLACK, DamageRegion, FrameCache, Renderer, Screen, action_card_bounds,
     action_card_duplicate_bounds, action_card_edit_bounds, action_card_move_bounds, buffer_format,
-    cards_bounds, rail_column, toolbar_bounds, transient_bounds, transient_damage,
+    cards_bounds, rail_column, sketched_shape, toolbar_bounds, transient_bounds, transient_damage,
 };
+use sgraffito::sketch::{self, SKETCH_SLACK, Seg};
 use wayland_client::protocol::wl_shm::Format;
 
 const W: u32 = 200;
@@ -2728,6 +2729,204 @@ fn a_turned_rectangle_paints_tall_instead_of_wide() {
             && right as f32 <= bounds.x + bounds.w + 1.0
             && bottom as f32 <= bounds.y + bounds.h + 1.0,
         "the turned ink escaped its damage box {bounds:?}"
+    );
+}
+
+/// Whether any pixel of the inclusive device-pixel box carries ink.
+fn content_in(buf: &[u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
+    (y0..=y1).any(|y| (x0..=x1).any(|x| content(buf, w, x, y)))
+}
+
+fn lerp2(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+/// Every point a command sequence actually draws, with each curve sampled.
+fn drawn_points(segs: &[Seg]) -> Vec<[f32; 2]> {
+    let mut out = Vec::new();
+    let mut at = [0.0, 0.0];
+    for seg in segs {
+        match *seg {
+            Seg::Move(p) | Seg::Line(p) => {
+                at = p;
+                out.push(p);
+            }
+            Seg::Quad(c, p) => {
+                for step in 0..=8 {
+                    let t = step as f32 / 8.0;
+                    out.push(lerp2(lerp2(at, c, t), lerp2(c, p, t), t));
+                }
+                at = p;
+            }
+            Seg::Cubic(a, b, p) => {
+                for step in 0..=8 {
+                    let t = step as f32 / 8.0;
+                    let ab = lerp2(at, a, t);
+                    let bc = lerp2(a, b, t);
+                    let cd = lerp2(b, p, t);
+                    out.push(lerp2(lerp2(ab, bc, t), lerp2(bc, cd, t), t));
+                }
+                at = p;
+            }
+        }
+    }
+    out
+}
+
+/// The distance from a point to a closed polyline, as a hand trace measures its wander.
+fn distance_to_outline(p: [f32; 2], samples: &[[f32; 2]]) -> f32 {
+    let mut nearest = f32::INFINITY;
+    for pair in samples
+        .iter()
+        .zip(samples.iter().cycle().skip(1))
+        .take(samples.len())
+    {
+        let (a, b) = (pair.0, pair.1);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > f32::EPSILON {
+            (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let q = [a[0] + dx * t, a[1] + dy * t];
+        nearest = nearest.min((p[0] - q[0]).hypot(p[1] - q[1]));
+    }
+    nearest
+}
+
+fn rounded_shape(from: [f32; 2], to: [f32; 2], roundness: u8) -> Shape {
+    Shape {
+        roundness: Some(roundness),
+        ..rect_shape(from, to)
+    }
+}
+
+#[test]
+fn a_rounded_rect_cuts_its_square_corner_and_keeps_its_top_edge() {
+    let (w, h) = (320u32, 260u32);
+    let shape = rounded_shape([80.0, 60.0], [220.0, 180.0], 2);
+    let mut buf = buffer(w, h);
+    frame(
+        &mut buf,
+        w,
+        h,
+        &sole_shape(shape),
+        &Overlay::default(),
+        None,
+    );
+    // The square corner at (80, 60) is 28 px outside the rounded arc at its nearest point; the old
+    // four-edge trace inked this pixel, so this assertion is the whole point of the change.
+    assert!(
+        !content(&buf, w, 81, 61),
+        "ink remained just inside the square corner, outside the rounded arc"
+    );
+    assert!(
+        content_in(&buf, w, 145, 55, 155, 66),
+        "the rounded outline lost the middle of its top edge"
+    );
+}
+
+#[test]
+fn a_stadium_has_no_square_corners_and_inks_its_two_extremes() {
+    let (w, h) = (320u32, 320u32);
+    let shape = rounded_shape([100.0, 50.0], [200.0, 250.0], 3);
+    let mut buf = buffer(w, h);
+    frame(
+        &mut buf,
+        w,
+        h,
+        &sole_shape(shape),
+        &Overlay::default(),
+        None,
+    );
+    for (x, y) in [(101, 51), (198, 51), (101, 248), (198, 248)] {
+        assert!(
+            !content(&buf, w, x, y),
+            "the stadium inked its square corner near {x},{y}"
+        );
+    }
+    assert!(
+        content_in(&buf, w, 95, 148, 105, 152),
+        "the stadium lost its left extreme"
+    );
+    assert!(
+        content_in(&buf, w, 195, 148, 205, 152),
+        "the stadium lost its right extreme"
+    );
+}
+
+#[test]
+fn a_rounded_outline_traces_within_the_slack_of_its_box() {
+    let box_ = Rect {
+        x: 40.0,
+        y: 30.0,
+        w: 180.0,
+        h: 120.0,
+    };
+    for radius in [0.0, 10.0, 28.0, 60.0] {
+        let samples = sketch::rounded_rect_outline(box_, radius);
+        for step in 0..8u64 {
+            let segs = sketch::outline(&samples, 3.0, step.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            for p in drawn_points(&segs) {
+                let reach = distance_to_outline(p, &samples);
+                assert!(
+                    reach <= SKETCH_SLACK + 0.01,
+                    "radius {radius} traced {reach} from its outline, past the {SKETCH_SLACK} slack at {p:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn two_elements_sharing_a_segment_draw_the_same_wobble_there() {
+    let shared = [[40.0, 40.0], [160.0, 40.0]];
+    let line = |colour: &str, tail: [f32; 2]| Shape {
+        kind: ShapeKind::Line,
+        color: colour.into(),
+        width: 3.0,
+        from: shared[0],
+        points: vec![shared[1]],
+        to: tail,
+        roundness: None,
+        rotate: 0.0,
+        id: 0,
+        attach: [None, None],
+        fill: None,
+    };
+    // Different colours give the two elements different element seeds, so only a seed derived from
+    // the shared segment's own endpoints can make the shared trace agree.
+    let one = line("#e01b24", [160.0, 120.0]);
+    let other = line("#33d17a", [240.0, 40.0]);
+    let one = sketched_shape(&one, one.seed());
+    let other = sketched_shape(&other, other.seed());
+    assert_eq!(
+        &one[..4],
+        &other[..4],
+        "the shared segment drew two different marks"
+    );
+}
+
+#[test]
+fn an_unrounded_rect_keeps_the_four_edge_trace() {
+    let shape = rect_shape([80.0, 60.0], [220.0, 180.0]);
+    let box_ = Rect {
+        x: 80.0,
+        y: 60.0,
+        w: 140.0,
+        h: 120.0,
+    };
+    let corners = [
+        [box_.x, box_.y],
+        [box_.x + box_.w, box_.y],
+        [box_.x + box_.w, box_.y + box_.h],
+        [box_.x, box_.y + box_.h],
+    ];
+    assert_eq!(
+        sketched_shape(&shape, shape.seed()),
+        sketch::closed(&corners, shape.width, shape.seed()),
+        "a sharp rectangle no longer uses the four separate edge traces"
     );
 }
 

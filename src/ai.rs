@@ -1934,22 +1934,73 @@ pub fn fit_kind(kind: MapKind, tree: &MindNode) -> MapKind {
 /// parent; a comparison's shared attribute hangs from both subjects.
 struct Placed {
     id: u64,
+    /// The root is depth 0 and every child is one deeper. The radial rings and the styling pass read
+    /// it; the other arrangements keep it for whatever draws them.
+    #[allow(dead_code)] // read by the renderer's styling pass, which lands separately
+    pub depth: usize,
     parents: Vec<u64>,
     centre: [f32; 2],
     size: [f32; 2],
     text: String,
 }
 
-/// The diagram's box padding around its text, the ring step between depths, and the gaps the other
-/// three arrangements use.
-const NODE_TEXT_SIZE: f32 = 16.0;
+/// The diagram's box padding around its text, and the ring step between depths.
 const NODE_PADDING: f32 = 10.0;
-const NODE_MIN_WIDTH: f32 = 120.0;
-const NODE_MAX_WIDTH: f32 = 200.0;
-const NODE_MIN_HEIGHT: f32 = 40.0;
-const NODE_STROKE: f32 = 2.0;
+
+/// The three looks a node can have — root, first-level branch, everything under it — in one table, so a
+/// diagram reads as a hierarchy instead of eighteen boxes of one face. A tier carries its text size, its
+/// stroke weight, the roundness kind its outline is traced with (`3` is a stadium, `2` follows the box's
+/// own height) and the opacity its fill is drawn at: the pen's colour at three strengths, never a colour
+/// the pen did not choose.
+#[derive(Clone, Copy)]
+struct Tier {
+    text: f32,
+    stroke: f32,
+    roundness: u8,
+    fill_alpha: u8,
+    min_width: f32,
+    max_width: f32,
+    min_height: f32,
+}
+
+const TIERS: [Tier; 3] = [
+    Tier {
+        text: 17.0,
+        stroke: 2.4,
+        roundness: 3,
+        fill_alpha: 0x42,
+        min_width: 140.0,
+        max_width: 220.0,
+        min_height: 44.0,
+    },
+    Tier {
+        text: 15.0,
+        stroke: 1.8,
+        roundness: 2,
+        fill_alpha: 0x1f,
+        min_width: 120.0,
+        max_width: 200.0,
+        min_height: 40.0,
+    },
+    Tier {
+        text: 13.0,
+        stroke: 1.3,
+        roundness: 2,
+        fill_alpha: 0x00,
+        min_width: 100.0,
+        max_width: 180.0,
+        min_height: 34.0,
+    },
+];
+
+fn tier(depth: usize) -> Tier {
+    TIERS[depth.min(TIERS.len() - 1)]
+}
 const EDGE_STROKE: f32 = 1.5;
 const RING_STEP: f32 = 190.0;
+/// The gap kept between two boxes sharing a ring. The ring's radius grows with the circumference its
+/// boxes need, so this is what keeps a crowded ring from folding its siblings into one another.
+const RING_GAP: f32 = 28.0;
 /// The gap between the columns of a tree, and between the rows of one.
 const TREE_COLUMN_GAP: f32 = 44.0;
 const TREE_ROW_GAP: f32 = 22.0;
@@ -1958,9 +2009,11 @@ const TREE_ROW_GAP: f32 = 22.0;
 const GROUP_PADDING: f32 = 18.0;
 const GROUP_TITLE_GAP: f32 = 10.0;
 const GROUP_STROKE: f32 = 1.5;
-/// A boundary is drawn at a little over half the ink, thin: it reads as a boundary and not as another
-/// node, and the edges it holds still carry the eye.
-const GROUP_ALPHA: u8 = 0x88;
+/// A branch is a *zone*, not a frame: a filled rounded backdrop with no outline. A faint stroke framed a
+/// group like a table cell — a second rectangle face competing with the nodes; a soft area groups without
+/// drawing a line the eye has to read as geometry.
+const ZONE_ALPHA: u8 = 0x12;
+const ZONE_ROUNDNESS: u8 = 2;
 /// Edges are drawn through their bends as a smooth curve: Excalidraw's proportional roundness.
 const EDGE_ROUNDNESS: u8 = 2;
 /// How much one axis has to dominate the other before an edge is routed as an elbow rather than a
@@ -1982,21 +2035,30 @@ fn cubic(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2], t: f32) -> [f32; 2]
         w0 * a[1] + w1 * b[1] + w2 * c[1] + w3 * d[1],
     ]
 }
-/// How far a fishbone's bones rise off its spine, how far apart they sit, and how far their own
-/// children step away from them.
+/// How far a fishbone's bones rise off its spine, how far apart they sit, how far their own children
+/// step away from them in x, and the gaps that keep the stack of children clear of the cause and of
+/// one another.
 const FISH_RISE: f32 = 120.0;
 const FISH_SPACING: f32 = 210.0;
 const FISH_STEP: f32 = 66.0;
-/// The widest a comparison's columns may stand apart, and how much of the room they use.
-const COMPARE_COLUMN: f32 = 300.0;
+/// The most a fishbone's spacing is squeezed to fit the room it was given. Past this the boxes would
+/// collide: the causes are spaced by their own widths, so the layout stops when it would fold.
+const FISH_SQUEEZE_MIN: f32 = 0.62;
+const FISH_CHILD_GAP: f32 = 11.0;
+const FISH_ROW_GAP: f32 = 14.0;
+/// The gap kept between the shared column of a comparison and the two subject columns.
+const COMPARE_GAP: f32 = 44.0;
+/// The gap between a subject and its own stack, and between a comparison's shared attribute boxes.
+const COMPARE_STACK_GAP: f32 = 44.0;
 
 /// The box a node's text needs: the natural width, clamped, then the height the wrapped text takes.
-fn node_size(text: &str, measure: &mut TextMeasure<'_>) -> [f32; 2] {
-    let natural = measure(text, NODE_TEXT_SIZE, None);
-    let width = (natural.0 + 2.0 * NODE_PADDING).clamp(NODE_MIN_WIDTH, NODE_MAX_WIDTH);
+fn node_size(text: &str, measure: &mut TextMeasure<'_>, depth: usize) -> [f32; 2] {
+    let tier = tier(depth);
+    let natural = measure(text, tier.text, None);
+    let width = (natural.0 + 2.0 * NODE_PADDING).clamp(tier.min_width, tier.max_width);
     let wrap = (width - 2.0 * NODE_PADDING).max(1.0);
-    let wrapped = measure(text, NODE_TEXT_SIZE, Some(wrap));
-    [width, (wrapped.1 + 2.0 * NODE_PADDING).max(NODE_MIN_HEIGHT)]
+    let wrapped = measure(text, tier.text, Some(wrap));
+    [width, (wrapped.1 + 2.0 * NODE_PADDING).max(tier.min_height)]
 }
 
 /// Lay `tree` out as `kind` about `anchor`.
@@ -2021,16 +2083,28 @@ pub fn layout_mindmap(
             nodes: radial_place(tree, anchor, measure),
             groups: Vec::new(),
             table: None,
+            compare: None,
         },
         MapKind::Tree(dir) => tree_place(tree, anchor, measure, dir),
-        MapKind::Fishbone => return fishbone_board(tree, anchor, color, measure),
-        MapKind::Compare => {
-            compare_place(tree, anchor, room, measure).unwrap_or_else(|| Arrangement {
-                nodes: radial_place(tree, anchor, measure),
-                groups: Vec::new(),
-                table: None,
-            })
+        MapKind::Fishbone => {
+            let full = fishbone_board(tree, anchor, color, measure, 1.0);
+            // A fishbone is as wide as its causes are apart, and a pinned arrangement cannot be swapped
+            // for a narrower one: the spacing itself gives, so three causes still fit the strip the card
+            // leaves instead of standing half of it under the panel.
+            let width = full.content_bounds().map_or(0.0, |box_| box_.w);
+            let fits = (2.0 * room).max(1.0);
+            if width <= fits {
+                return full;
+            }
+            let scale = (fits / width).clamp(FISH_SQUEEZE_MIN, 1.0);
+            return fishbone_board(tree, anchor, color, measure, scale);
         }
+        MapKind::Compare => compare_place(tree, anchor, measure).unwrap_or_else(|| Arrangement {
+            nodes: radial_place(tree, anchor, measure),
+            groups: Vec::new(),
+            table: None,
+            compare: None,
+        }),
     };
     match kind {
         MapKind::Grid => {
@@ -2040,9 +2114,21 @@ pub fn layout_mindmap(
                 .map_or(Route::Branches(Dir::Down), Route::Table);
             assemble_routed(&arrangement, color, measure, route)
         }
+        MapKind::Radial => assemble_routed(
+            &arrangement,
+            color,
+            measure,
+            Route::Radial { centre: anchor },
+        ),
         MapKind::Tree(dir) => assemble_routed(&arrangement, color, measure, Route::Branches(dir)),
-        MapKind::Compare => assemble_routed(&arrangement, color, measure, Route::ByAxis),
-        _ => assemble_routed(&arrangement, color, measure, Route::Direct),
+        MapKind::Compare => {
+            let route = arrangement
+                .compare
+                .clone()
+                .map_or(Route::ByAxis, Route::Compare);
+            assemble_routed(&arrangement, color, measure, route)
+        }
+        MapKind::Fishbone => unreachable!("the fishbone draws its own board"),
     }
 }
 
@@ -2055,6 +2141,17 @@ struct Arrangement {
     groups: Vec<Rect>,
     /// The channels a table's edges run in, when this arrangement is a table.
     table: Option<TableRoute>,
+    /// Where a comparison's shared column is joined, when this arrangement is a comparison.
+    compare: Option<CompareRoute>,
+}
+
+/// How a comparison reaches its shared column: out of the subject's bottom, down a channel just left
+/// of the shared stack, and in at the attribute's own height. Without it the edge to a lower shared
+/// attribute is drawn through the attributes above it.
+#[derive(Debug, Clone, PartialEq)]
+struct CompareRoute {
+    /// The x the shared stack is reached down, just left of every shared box.
+    channel: f32,
 }
 
 /// The room a table keeps for its channels: the bus under the root, the lane above each row, and the
@@ -2092,12 +2189,27 @@ fn column_channel<'a>(parent: &'a Placed, placed: impl Iterator<Item = &'a Place
     left - LADDER_INSET
 }
 
+/// The same channel for one subject's own attributes in a comparison. The shared attributes also
+/// name the subject as a parent, but they sit in the middle column, so measuring a channel from them
+/// would drag the right subject's channel across the whole diagram.
+fn unique_channel(parent: &Placed, placed: &[Placed]) -> f32 {
+    let left = std::iter::once(parent)
+        .chain(
+            placed
+                .iter()
+                .filter(|node| node.parents.len() == 1 && node.parents[0] == parent.id),
+        )
+        .map(|node| node.centre[0] - node.size[0] / 2.0)
+        .fold(f32::INFINITY, f32::min);
+    left - LADDER_INSET
+}
+
 /// How far apart the samples of an orthogonal route are. The renderer draws a curve through every point,
 /// so a route is walked at this pitch: dense enough that the curve follows the route, and sparse enough
 /// that its corners are rounded rather than sharp.
 const CHANNEL_STEP: f32 = 9.0;
 
-/// A walk along an orthogonal route: every corner kept, and a sample every [`CHANNEL_STEP`] between them.
+/// The walk along an orthogonal route: every corner kept, and a sample every [`CHANNEL_STEP`] between them.
 fn channel_path(corners: &[[f32; 2]]) -> Vec<[f32; 2]> {
     let mut out = Vec::new();
     for pair in corners.windows(2) {
@@ -2111,6 +2223,46 @@ fn channel_path(corners: &[[f32; 2]]) -> Vec<[f32; 2]> {
         out.push(b);
     }
     out
+}
+
+/// A ring's edge: a spoke out from the parent to the middle of the annulus, an arc around the ring
+/// at that radius, and a spoke in to the child. A straight chord would cut through the root whenever
+/// a branch owns more than half the circle, and through the middle of the ring otherwise.
+fn radial_bends(centre: [f32; 2], parent: &Placed, child: &Placed) -> Vec<[f32; 2]> {
+    let from = sub(parent.centre, centre);
+    let to = sub(child.centre, centre);
+    let inner = (from[0] * from[0] + from[1] * from[1]).sqrt();
+    // The root has no angle: its edge is a straight spoke, which already runs through no other ring.
+    if inner <= f32::EPSILON {
+        return Vec::new();
+    }
+    let outer = (to[0] * to[0] + to[1] * to[1]).sqrt();
+    let start = from[1].atan2(from[0]);
+    let end = to[1].atan2(to[0]);
+    let mut sweep = end - start;
+    while sweep > std::f32::consts::PI {
+        sweep -= std::f32::consts::TAU;
+    }
+    while sweep < -std::f32::consts::PI {
+        sweep += std::f32::consts::TAU;
+    }
+    let mid = (inner + outer) / 2.0;
+    let at = |angle: f32| [centre[0] + mid * angle.cos(), centre[1] + mid * angle.sin()];
+    // The arc is sampled finely enough that the renderer's curve follows it rather than cutting the
+    // chord across the annulus.
+    let steps = (mid * sweep.abs() / CHANNEL_STEP).ceil().max(1.0) as usize;
+    let mut corners = Vec::with_capacity(steps + 3);
+    corners.push(parent.centre);
+    corners.push(at(start));
+    for step in 1..steps {
+        corners.push(at(start + sweep * step as f32 / steps as f32));
+    }
+    corners.push(at(end));
+    corners.push(child.centre);
+    let mut bends = channel_path(&corners);
+    // `assemble_routed` adds the child's centre itself; a bend on it would be no bend.
+    bends.pop();
+    bends
 }
 
 /// The middle of the free corridor between two nodes, measured from their edges rather than their
@@ -2127,14 +2279,18 @@ fn gap_mid(a_centre: f32, a_size: f32, b_centre: f32, b_size: f32) -> f32 {
 /// a route only decides where its bend points are.
 #[derive(Clone, PartialEq, Debug)]
 enum Route {
-    /// Straight from one node to the other: a ring's spokes and a fishbone's ribs are already paths.
-    Direct,
+    /// A ring's edge: a spoke out to the middle of the annulus between the two rings, an arc across
+    /// it, and a spoke back in. A chord would cut through the root when a branch owns a wide slice.
+    Radial { centre: [f32; 2] },
     /// Through the corridor between two layers of a decomposition, leaving the parent and landing on the
     /// child along the direction it grows: sideways when it grows to the right, downwards when it grows
     /// down.
     Branches(Dir),
     /// Along whichever axis the two nodes are furthest apart on: a comparison stacks vertically.
     ByAxis,
+    /// A comparison: each subject's edges leave its bottom and come down a channel beside the shared
+    /// stack, and the subject's own attributes are reached down a channel beside their stack.
+    Compare(CompareRoute),
     /// A table: the root's edges leave downwards, run down a channel beside the cells and turn in at the
     /// lane above the row they belong to, so no edge crosses a row to reach the one beneath it.
     Table(TableRoute),
@@ -2174,7 +2330,7 @@ impl Route {
         let across = gap_mid(from[0], parent.size[0], to[0], child.size[0]);
         let down = gap_mid(from[1], parent.size[1], to[1], child.size[1]);
         let bends = match self {
-            Route::Direct => Vec::new(),
+            Route::Radial { centre } => radial_bends(*centre, parent, child),
             Route::Table(table) => {
                 if !parent.parents.is_empty() {
                     // Inside a cell the children hang from their title, one under the other.
@@ -2222,8 +2378,9 @@ impl Route {
                     .collect()
             }
             // An elbow reads as a route when the two sit mostly above one another; at an angle it is a
-            // detour, and the curve of a straight line is what says the two are joined.
-            Route::ByAxis => {
+            // detour, and the curve of a straight line is what says the two are joined. A comparison's
+            // root reaches its subjects this way; its stacks are routed in `assemble_routed`.
+            Route::ByAxis | Route::Compare(_) => {
                 let (dx, dy) = ((to[0] - from[0]).abs(), (to[1] - from[1]).abs());
                 if dy >= dx * ELBOW_RATIO {
                     vec![[from[0], down], [to[0], down]]
@@ -2340,7 +2497,11 @@ pub fn layout_kinds(
             if levels(tree) >= 3 && !kinds.contains(&MapKind::Radial) {
                 kinds.push(MapKind::Radial);
             }
-            if tree.children.len() >= 3 && !kinds.contains(&MapKind::Grid) {
+            // A table is a reading of a *wide* level, not of any three branches: with cell widths measured
+            // from the tier's smaller text, a three-branch decomposition costs narrower as a table than as
+            // a tree, and the shape of the answer would silently change with a font size. The width rule
+            // decides here; the view key can still show any structure as a table.
+            if tree.children.len() >= WIDE_LEVEL && !kinds.contains(&MapKind::Grid) {
                 kinds.push(fit_kind(MapKind::Grid, tree));
             }
             kinds
@@ -2593,6 +2754,17 @@ fn assemble_routed(
                 (Route::Table(_), 2..) if !parent.parents.is_empty() => {
                     ladder_bends(parent, node, column_channel(parent, placed.iter()))
                 }
+                // A comparison's shared attribute belongs to both subjects: its edges leave each
+                // subject's bottom and come down a channel left of the shared stack. Its other
+                // attributes are a column, so they get a ladder like any other column.
+                (Route::Compare(compare), _)
+                    if !parent.parents.is_empty() && node.parents.len() > 1 =>
+                {
+                    ladder_bends(parent, node, compare.channel)
+                }
+                (Route::Compare(_), 2..) if !parent.parents.is_empty() => {
+                    ladder_bends(parent, node, unique_channel(parent, placed))
+                }
                 _ => route.bends(parent, node),
             };
             let mut points = Vec::with_capacity(bends.len() + 2);
@@ -2617,24 +2789,25 @@ fn assemble_routed(
 fn push_group(board: &mut Board, id: u64, rect: Rect, color: &str) {
     board.shapes.push(Shape {
         kind: ShapeKind::Rect,
-        color: faded(color),
+        // No outline at all: the zone is the fill, and the colour it is filled with is the pen's own.
+        color: at_alpha(color, 0),
         width: GROUP_STROKE,
         from: [rect.x, rect.y],
         to: [rect.x + rect.w, rect.y + rect.h],
         rotate: 0.0,
         id,
         points: Vec::new(),
-        roundness: None,
+        roundness: Some(ZONE_ROUNDNESS),
         attach: [None, None],
-        fill: None,
+        fill: Some(at_alpha(color, ZONE_ALPHA)),
     });
 }
 
 /// `#rrggbb` at `alpha` of its strength; a colour that already carries an alpha keeps its own hue.
-fn faded(color: &str) -> String {
+fn at_alpha(color: &str, alpha: u8) -> String {
     let hex = color.trim_start_matches('#');
     let rgb = &hex[..hex.len().min(6)];
-    format!("#{rgb}{GROUP_ALPHA:02x}")
+    format!("#{rgb}{alpha:02x}")
 }
 
 /// One connector, through its bend points. The first and last segments are what the attachments aim
@@ -2683,10 +2856,11 @@ fn push_edge(
 }
 
 fn push_node(board: &mut Board, node: &Placed, color: &str, measure: &mut TextMeasure<'_>) {
+    let tier = tier(node.depth);
     board.shapes.push(Shape {
         kind: ShapeKind::Rect,
         color: color.to_string(),
-        width: NODE_STROKE,
+        width: tier.stroke,
         from: [
             node.centre[0] - node.size[0] / 2.0,
             node.centre[1] - node.size[1] / 2.0,
@@ -2698,17 +2872,17 @@ fn push_node(board: &mut Board, node: &Placed, color: &str, measure: &mut TextMe
         rotate: 0.0,
         id: node.id,
         points: Vec::new(),
-        roundness: None,
+        roundness: Some(tier.roundness),
         attach: [None, None],
-        fill: None,
+        fill: (tier.fill_alpha > 0).then(|| at_alpha(color, tier.fill_alpha)),
     });
     let wrap = (node.size[0] - 2.0 * NODE_PADDING).max(1.0);
-    let (width, height) = measure(&node.text, NODE_TEXT_SIZE, Some(wrap));
+    let (width, height) = measure(&node.text, tier.text, Some(wrap));
     board.texts.push(TextItem {
         x: node.centre[0] - width / 2.0,
         y: node.centre[1] - height / 2.0,
         color: color.to_string(),
-        size: NODE_TEXT_SIZE,
+        size: tier.text,
         text: node.text.clone(),
         link: None,
         container: Some(node.id),
@@ -2721,7 +2895,7 @@ fn push_node(board: &mut Board, node: &Placed, color: &str, measure: &mut TextMe
 /// leaves downwards, runs down the channel beside the cells, and turns in at the lane above the row it
 /// belongs to — a cell in the second row is reached without crossing the first.
 fn grid_place(tree: &MindNode, anchor: [f32; 2], measure: &mut TextMeasure<'_>) -> Arrangement {
-    let root_size = node_size(&tree.text, measure);
+    let root_size = node_size(&tree.text, measure, 0);
     struct Cell {
         title: [f32; 2],
         children: Vec<([f32; 2], String)>,
@@ -2732,11 +2906,11 @@ fn grid_place(tree: &MindNode, anchor: [f32; 2], measure: &mut TextMeasure<'_>) 
         .children
         .iter()
         .map(|branch| {
-            let title = node_size(&branch.text, measure);
+            let title = node_size(&branch.text, measure, 1);
             let children: Vec<([f32; 2], String)> = branch
                 .children
                 .iter()
-                .map(|child| (node_size(&child.text, measure), child.text.clone()))
+                .map(|child| (node_size(&child.text, measure, 2), child.text.clone()))
                 .collect();
             let stack: f32 = children.iter().map(|(size, _)| size[1]).sum::<f32>()
                 + TREE_ROW_GAP * children.len().saturating_sub(1) as f32;
@@ -2758,6 +2932,7 @@ fn grid_place(tree: &MindNode, anchor: [f32; 2], measure: &mut TextMeasure<'_>) 
         return Arrangement {
             nodes: vec![Placed {
                 id: 1,
+                depth: 0,
                 parents: Vec::new(),
                 centre: anchor,
                 size: root_size,
@@ -2765,6 +2940,7 @@ fn grid_place(tree: &MindNode, anchor: [f32; 2], measure: &mut TextMeasure<'_>) 
             }],
             groups: Vec::new(),
             table: None,
+            compare: None,
         };
     }
     let count = cells.len();
@@ -2796,6 +2972,7 @@ fn grid_place(tree: &MindNode, anchor: [f32; 2], measure: &mut TextMeasure<'_>) 
     let mut next = 2u64;
     placed.push(Placed {
         id: 1,
+        depth: 0,
         parents: Vec::new(),
         centre: [left + grid_w / 2.0, anchor[1]],
         size: root_size,
@@ -2814,6 +2991,7 @@ fn grid_place(tree: &MindNode, anchor: [f32; 2], measure: &mut TextMeasure<'_>) 
         next += 1;
         placed.push(Placed {
             id: title_id,
+            depth: 1,
             parents: vec![1],
             centre: [centre_x, row_top + GROUP_TITLE_GAP + cell.title[1] / 2.0],
             size: cell.title,
@@ -2824,6 +3002,7 @@ fn grid_place(tree: &MindNode, anchor: [f32; 2], measure: &mut TextMeasure<'_>) 
         for (size, text) in &cell.children {
             placed.push(Placed {
                 id: next,
+                depth: 2,
                 parents: vec![title_id],
                 centre: [centre_x, child_top + size[1] / 2.0],
                 size: *size,
@@ -2848,6 +3027,7 @@ fn grid_place(tree: &MindNode, anchor: [f32; 2], measure: &mut TextMeasure<'_>) 
             bus,
             lanes,
         }),
+        compare: None,
     }
 }
 
@@ -2855,6 +3035,7 @@ fn grid_place(tree: &MindNode, anchor: [f32; 2], measure: &mut TextMeasure<'_>) 
 /// to how much of the map hangs below it. Every slice runs the same way — children are laid out in
 /// source order, clockwise from the right — so the eye has one direction to follow.
 fn radial_place(tree: &MindNode, anchor: [f32; 2], measure: &mut TextMeasure<'_>) -> Vec<Placed> {
+    let radii = ring_radii(tree, measure);
     let mut placed = Vec::new();
     let mut next = 1u64;
     ring(
@@ -2863,12 +3044,84 @@ fn radial_place(tree: &MindNode, anchor: [f32; 2], measure: &mut TextMeasure<'_>
         0.0,
         std::f32::consts::TAU,
         anchor,
+        &radii,
         &mut next,
         measure,
         &mut placed,
         None,
     );
     placed
+}
+
+/// The radius of every ring. The fixed step is a floor, not the rule: a ring that holds many or wide
+/// labels needs more circumference, so its radius grows until the boxes fit around it. Boxes are not
+/// all the same size, so the ring also has to satisfy every neighbouring pair, not just the average.
+fn ring_radii(tree: &MindNode, measure: &mut TextMeasure<'_>) -> Vec<f32> {
+    struct RingNode {
+        angle: f32,
+        size: [f32; 2],
+    }
+    fn walk(
+        node: &MindNode,
+        depth: usize,
+        start: f32,
+        end: f32,
+        rings: &mut Vec<Vec<RingNode>>,
+        measure: &mut TextMeasure<'_>,
+    ) {
+        if rings.len() <= depth {
+            rings.resize_with(depth + 1, Vec::new);
+        }
+        rings[depth].push(RingNode {
+            angle: (start + end) / 2.0,
+            size: node_size(&node.text, measure, depth),
+        });
+        let total: u32 = node.children.iter().map(leaves).sum();
+        let mut from = start;
+        for child in &node.children {
+            let share = (end - start) * leaves(child) as f32 / total as f32;
+            walk(child, depth + 1, from, from + share, rings, measure);
+            from += share;
+        }
+    }
+    let mut rings = Vec::new();
+    walk(tree, 0, 0.0, std::f32::consts::TAU, &mut rings, measure);
+    let mut radii = vec![0.0f32; rings.len()];
+    // The radius of a box's farthest corner from its centre. Two rings have to stand this far apart
+    // on each side of the edge's mid-radius, or a corner of either ring reaches into the annulus the
+    // edge arcs through. A child directly outward from its parent is the same fact seen head-on.
+    let reach = |nodes: &[RingNode]| {
+        nodes
+            .iter()
+            .map(|node| ((node.size[0] / 2.0).powi(2) + (node.size[1] / 2.0).powi(2)).sqrt())
+            .fold(0.0, f32::max)
+    };
+    for (depth, nodes) in rings.iter().enumerate().skip(1) {
+        let need: f32 = nodes.iter().map(|node| node.size[0] + RING_GAP).sum();
+        let mut radius = (RING_STEP * depth as f32).max(need / std::f32::consts::TAU);
+        if nodes.len() > 1 {
+            // Every neighbour pair has to clear both axes: a chord longer than the boxes' half
+            // extents on each axis cannot still overlap in one of them.
+            let mut order: Vec<usize> = (0..nodes.len()).collect();
+            order.sort_by(|a, b| nodes[*a].angle.total_cmp(&nodes[*b].angle));
+            for (slot, index) in order.iter().enumerate() {
+                let a = &nodes[*index];
+                let b = &nodes[order[(slot + 1) % order.len()]];
+                let mut sweep = (b.angle - a.angle).abs();
+                if sweep > std::f32::consts::PI {
+                    sweep = std::f32::consts::TAU - sweep;
+                }
+                let across = (a.size[0] + b.size[0]) / 2.0 + RING_GAP;
+                let along = (a.size[1] + b.size[1]) / 2.0 + RING_GAP;
+                let chord = (across * across + along * along).sqrt();
+                let sine = (sweep / 2.0).sin().abs().max(1e-3);
+                radius = radius.max(chord / (2.0 * sine));
+            }
+        }
+        let clearance = 2.0 * reach(nodes).max(reach(&rings[depth - 1])) + RING_GAP;
+        radii[depth] = radius.max(radii[depth - 1] + clearance);
+    }
+    radii
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2878,6 +3131,7 @@ fn ring(
     start: f32,
     end: f32,
     anchor: [f32; 2],
+    radii: &[f32],
     next: &mut u64,
     measure: &mut TextMeasure<'_>,
     out: &mut Vec<Placed>,
@@ -2886,16 +3140,20 @@ fn ring(
     let id = *next;
     *next += 1;
     let angle = (start + end) / 2.0;
-    let radius = RING_STEP * depth as f32;
+    let radius = radii
+        .get(depth)
+        .copied()
+        .unwrap_or(RING_STEP * depth as f32);
     let centre = [
         anchor[0] + radius * angle.cos(),
         anchor[1] + radius * angle.sin(),
     ];
     out.push(Placed {
         id,
+        depth,
         parents: parent.into_iter().collect(),
         centre,
-        size: node_size(&node.text, measure),
+        size: node_size(&node.text, measure, depth),
         text: node.text.clone(),
     });
     let total: u32 = node.children.iter().map(leaves).sum();
@@ -2908,6 +3166,7 @@ fn ring(
             from,
             from + share,
             anchor,
+            radii,
             next,
             measure,
             out,
@@ -2954,7 +3213,7 @@ fn tree_place(
         .iter()
         .zip(&bands)
         .map(|(child, band)| {
-            subtree_across(child, measure, dir)
+            subtree_across(child, measure, dir, 1)
                 + band
                 + TREE_ROW_GAP
                 + if child.children.is_empty() {
@@ -2969,9 +3228,10 @@ fn tree_place(
     let mut groups = Vec::new();
     let mut next = 1u64;
     // The root first, level with the middle of what hangs from it.
-    let root_size = node_size(&tree.text, measure);
+    let root_size = node_size(&tree.text, measure, 0);
     placed.push(Placed {
         id: next,
+        depth: 0,
         parents: Vec::new(),
         centre: dir.point(layers[0] + dir.along(root_size) / 2.0, across_centre),
         size: root_size,
@@ -3009,6 +3269,7 @@ fn tree_place(
         nodes: placed,
         groups,
         table: None,
+        compare: None,
     }
 }
 
@@ -3018,7 +3279,7 @@ fn title_band(node: &MindNode, measure: &mut TextMeasure<'_>) -> f32 {
     if node.children.is_empty() {
         return 0.0;
     }
-    node_size(&node.text, measure)[1] + 2.0 * GROUP_TITLE_GAP + GROUP_PADDING
+    node_size(&node.text, measure, 1)[1] + 2.0 * GROUP_TITLE_GAP + GROUP_PADDING
 }
 
 /// The box around the nodes with ids `first..=last`, which placement numbers contiguously.
@@ -3082,7 +3343,7 @@ fn measure_depths(
     measure: &mut TextMeasure<'_>,
     dir: Dir,
 ) {
-    let along = dir.along(node_size(&node.text, measure));
+    let along = dir.along(node_size(&node.text, measure, depth));
     layer[depth] = layer[depth].max(along);
     for child in &node.children {
         measure_depths(child, depth + 1, layer, measure, dir);
@@ -3090,15 +3351,15 @@ fn measure_depths(
 }
 
 /// The vertical room a subtree needs: its own box, or its children's bands and the gaps between them.
-fn subtree_across(node: &MindNode, measure: &mut TextMeasure<'_>, dir: Dir) -> f32 {
-    let own = dir.across(node_size(&node.text, measure));
+fn subtree_across(node: &MindNode, measure: &mut TextMeasure<'_>, dir: Dir, depth: usize) -> f32 {
+    let own = dir.across(node_size(&node.text, measure, depth));
     if node.children.is_empty() {
         return own;
     }
     let children: f32 = node
         .children
         .iter()
-        .map(|child| subtree_across(child, measure, dir))
+        .map(|child| subtree_across(child, measure, dir, depth + 1))
         .sum::<f32>()
         + TREE_ROW_GAP * (node.children.len() - 1) as f32;
     own.max(children)
@@ -3118,10 +3379,11 @@ fn place_tree(
 ) -> u64 {
     let id = *next;
     *next += 1;
-    let band = subtree_across(node, measure, dir);
-    let size = node_size(&node.text, measure);
+    let band = subtree_across(node, measure, dir, depth);
+    let size = node_size(&node.text, measure, depth);
     out.push(Placed {
         id,
+        depth,
         parents: parent.into_iter().collect(),
         centre: dir.point(layers[depth] + dir.along(size) / 2.0, start + band / 2.0),
         size,
@@ -3133,7 +3395,7 @@ fn place_tree(
     let children: f32 = node
         .children
         .iter()
-        .map(|child| subtree_across(child, measure, dir))
+        .map(|child| subtree_across(child, measure, dir, depth + 1))
         .sum::<f32>()
         + TREE_ROW_GAP * (node.children.len() - 1) as f32;
     let mut at = start + (band - children) / 2.0;
@@ -3149,7 +3411,7 @@ fn place_tree(
             Some(id),
             dir,
         );
-        at += subtree_across(child, measure, dir) + TREE_ROW_GAP;
+        at += subtree_across(child, measure, dir, 1) + TREE_ROW_GAP;
     }
     id
 }
@@ -3162,12 +3424,17 @@ fn fishbone_board(
     anchor: [f32; 2],
     color: &str,
     measure: &mut TextMeasure<'_>,
+    scale: f32,
 ) -> Board {
+    let spacing = FISH_SPACING * scale;
+    let rise = FISH_RISE * scale;
+    let step_width = FISH_STEP * scale;
     let mut board = Board::default();
     let mut next = 1u64;
-    let root_size = node_size(&tree.text, measure);
+    let root_size = node_size(&tree.text, measure, 0);
     let root = Placed {
         id: next,
+        depth: 0,
         parents: Vec::new(),
         centre: anchor,
         size: root_size,
@@ -3177,7 +3444,7 @@ fn fishbone_board(
     let spine_start = [anchor[0] + root_size[0] / 2.0, anchor[1]];
     let bones = tree.children.len().max(1);
     let spine_end = [
-        spine_start[0] + FISH_SPACING * bones as f32 - FISH_SPACING * 0.45,
+        spine_start[0] + spacing * bones as f32 - spacing * 0.45,
         anchor[1],
     ];
     // The spine hangs from the effect; its far end is free, which is what a spine is.
@@ -3205,9 +3472,9 @@ fn fishbone_board(
     for (index, cause) in tree.children.iter().enumerate() {
         // Above, below, above… so consecutive causes never sit on top of each other.
         let side = if index % 2 == 0 { -1.0 } else { 1.0 };
-        let along = spine_start[0] + FISH_SPACING * (index as f32 + 1.0);
-        let bone_end = [along + FISH_RISE * 0.42, anchor[1] + side * FISH_RISE];
-        let cause_size = node_size(&cause.text, measure);
+        let along = spine_start[0] + spacing * (index as f32 + 1.0);
+        let bone_end = [along + rise * 0.42, anchor[1] + side * rise];
+        let cause_size = node_size(&cause.text, measure, 1);
         let cause_id = next;
         next += 1;
         let cause_centre = [
@@ -3239,6 +3506,7 @@ fn fishbone_board(
             &mut board,
             &Placed {
                 id: cause_id,
+                depth: 1,
                 parents: Vec::new(),
                 centre: cause_centre,
                 size: cause_size,
@@ -3247,35 +3515,67 @@ fn fishbone_board(
             color,
             measure,
         );
-        for (step, child) in cause.children.iter().enumerate() {
-            let child_size = node_size(&child.text, measure);
-            let centre = [
-                cause_centre[0] + (step as f32 + 1.0) * FISH_STEP * 0.55,
-                cause_centre[1] + side * (step as f32 + 1.0) * FISH_STEP,
-            ];
-            let child_id = next;
-            next += 1;
-            push_edge(
-                &mut board,
-                next,
-                &[cause_centre, centre],
-                cause_id,
-                child_id,
-                color,
-            );
-            next += 1;
-            push_node(
-                &mut board,
-                &Placed {
-                    id: child_id,
-                    parents: Vec::new(),
-                    centre,
-                    size: child_size,
-                    text: child.text.clone(),
-                },
-                color,
-                measure,
-            );
+        // The children keep the x they always had, but stack clear of one another in y: a wrapped
+        // label is taller than the fixed step the diagonal used, and two of them used to overlap.
+        let children: Vec<([f32; 2], String)> = cause
+            .children
+            .iter()
+            .map(|child| (node_size(&child.text, measure, 2), child.text.clone()))
+            .collect();
+        if !children.is_empty() {
+            let across: Vec<f32> = (0..children.len())
+                .map(|step| cause_centre[0] + (step as f32 + 1.0) * step_width * 0.55)
+                .collect();
+            // One channel to the left of every child serves the whole stack, so the line to a child
+            // never runs through the ones before it.
+            let channel = children
+                .iter()
+                .zip(&across)
+                .map(|((size, _), x)| x - size[0] / 2.0)
+                .fold(f32::INFINITY, f32::min)
+                - LADDER_INSET;
+            let edge_y = cause_centre[1] + side * (cause_size[1] / 2.0 + FISH_CHILD_GAP);
+            let mut near =
+                cause_centre[1] + side * (cause_size[1] / 2.0 + FISH_CHILD_GAP + FISH_ROW_GAP);
+            for ((child_size, text), x) in children.iter().zip(&across) {
+                let centre = [*x, near + side * child_size[1] / 2.0];
+                near += side * (child_size[1] + FISH_ROW_GAP);
+                let child_id = next;
+                next += 1;
+                // Out of the cause, across above the stack, down its channel, and in at the child's
+                // own height: an elbow, because the diagonal passed through every child before it.
+                // Sampled like every other orthogonal route: the renderer smooths a polyline through its
+                // vertices, so corners this close together are what turned elbows into loops.
+                push_edge(
+                    &mut board,
+                    next,
+                    &channel_path(&[
+                        cause_centre,
+                        [cause_centre[0], edge_y],
+                        [channel, edge_y],
+                        [channel, centre[1]],
+                        [centre[0] - child_size[0] / 2.0, centre[1]],
+                        centre,
+                    ]),
+                    cause_id,
+                    child_id,
+                    color,
+                );
+                next += 1;
+                push_node(
+                    &mut board,
+                    &Placed {
+                        id: child_id,
+                        depth: 2,
+                        parents: Vec::new(),
+                        centre,
+                        size: *child_size,
+                        text: text.clone(),
+                    },
+                    color,
+                    measure,
+                );
+            }
         }
     }
     push_node(&mut board, &root, color, measure);
@@ -3288,7 +3588,6 @@ fn fishbone_board(
 fn compare_place(
     tree: &MindNode,
     anchor: [f32; 2],
-    room: f32,
     measure: &mut TextMeasure<'_>,
 ) -> Option<Arrangement> {
     let mut subjects = tree.children.iter();
@@ -3312,17 +3611,37 @@ fn compare_place(
             .filter(|child| !common.iter().any(|c| c.eq_ignore_ascii_case(&child.text)))
             .collect()
     }
+    let left_unique = unique(left, &common);
+    let right_unique = unique(right, &common);
     let mut placed = Vec::new();
     let mut next = 1u64;
     let root_id = next;
     next += 1;
-    let root_size = node_size(&tree.text, measure);
-    let left_size = node_size(&left.text, measure);
-    let right_size = node_size(&right.text, measure);
+    let root_size = node_size(&tree.text, measure, 0);
+    let left_size = node_size(&left.text, measure, 1);
+    let right_size = node_size(&right.text, measure, 1);
+    let left_sizes: Vec<[f32; 2]> = left_unique
+        .iter()
+        .map(|node| node_size(&node.text, measure, 2))
+        .collect();
+    let right_sizes: Vec<[f32; 2]> = right_unique
+        .iter()
+        .map(|node| node_size(&node.text, measure, 2))
+        .collect();
+    let shared_sizes: Vec<[f32; 2]> = common
+        .iter()
+        .map(|text| node_size(text, measure, 2))
+        .collect();
+    // The columns stand apart by what their widest boxes need, not by a fixed guess: the shared
+    // column sits in the middle, and each subject column and its attributes sit a gap outside it.
+    let side_max_w = left_size[0]
+        .max(right_size[0])
+        .max(left_sizes.iter().map(|size| size[0]).fold(0.0, f32::max))
+        .max(right_sizes.iter().map(|size| size[0]).fold(0.0, f32::max));
+    let shared_max_w = shared_sizes.iter().map(|size| size[0]).fold(0.0, f32::max);
+    let column = (shared_max_w + side_max_w) / 2.0 + COMPARE_GAP;
     // The subjects sit level with each other, the topic above them, and the shared attributes between.
     let subject_y = anchor[1] - 40.0;
-    // The subjects stand as far apart as the room allows, never wider than a double bubble reads.
-    let column = (room * 0.34).clamp(130.0, COMPARE_COLUMN);
     let left_centre = [anchor[0] - column, subject_y];
     let right_centre = [anchor[0] + column, subject_y];
     let left_id = next;
@@ -3331,6 +3650,7 @@ fn compare_place(
     next += 1;
     placed.push(Placed {
         id: left_id,
+        depth: 1,
         parents: vec![root_id],
         centre: left_centre,
         size: left_size,
@@ -3338,6 +3658,7 @@ fn compare_place(
     });
     placed.push(Placed {
         id: right_id,
+        depth: 1,
         parents: vec![root_id],
         centre: right_centre,
         size: right_size,
@@ -3347,39 +3668,52 @@ fn compare_place(
         0,
         Placed {
             id: root_id,
+            depth: 0,
             parents: Vec::new(),
             centre: [anchor[0], subject_y - 220.0],
             size: root_size,
             text: tree.text.clone(),
         },
     );
-    let mut stack =
-        |nodes: &[&MindNode], x: f32, parents: &[u64], next: &mut u64, placed: &mut Vec<Placed>| {
-            let mut y = subject_y + 150.0;
-            for node in nodes {
-                let size = node_size(&node.text, measure);
-                let id = *next;
-                *next += 1;
-                placed.push(Placed {
-                    id,
-                    parents: parents.to_vec(),
-                    centre: [x, y + size[1] / 2.0],
-                    size,
-                    text: node.text.clone(),
-                });
-                y += size[1] + TREE_ROW_GAP;
-            }
-        };
+    // The shared column starts below the taller subject, so its boxes never sit beside the subject
+    // they are compared through. Each subject's own stack starts below that subject.
+    let subject_height = left_size[1].max(right_size[1]);
+    let shared_start = subject_y + subject_height / 2.0 + COMPARE_STACK_GAP;
+    let shared_channel = anchor[0] - shared_max_w / 2.0 - LADDER_INSET;
+    let mut stack = |nodes: &[&MindNode],
+                     x: f32,
+                     start: f32,
+                     parents: &[u64],
+                     next: &mut u64,
+                     placed: &mut Vec<Placed>| {
+        let mut y = start;
+        for node in nodes {
+            let size = node_size(&node.text, measure, 2);
+            let id = *next;
+            *next += 1;
+            placed.push(Placed {
+                id,
+                depth: 2,
+                parents: parents.to_vec(),
+                centre: [x, y + size[1] / 2.0],
+                size,
+                text: node.text.clone(),
+            });
+            y += size[1] + TREE_ROW_GAP;
+        }
+    };
     stack(
-        &unique(left, &common),
+        &left_unique,
         anchor[0] - column,
+        subject_y + left_size[1] / 2.0 + COMPARE_STACK_GAP,
         &[left_id],
         &mut next,
         &mut placed,
     );
     stack(
-        &unique(right, &common),
+        &right_unique,
         anchor[0] + column,
+        subject_y + right_size[1] / 2.0 + COMPARE_STACK_GAP,
         &[right_id],
         &mut next,
         &mut placed,
@@ -3395,6 +3729,7 @@ fn compare_place(
     stack(
         &shared_refs,
         anchor[0],
+        shared_start,
         &[left_id, right_id],
         &mut next,
         &mut placed,
@@ -3405,6 +3740,9 @@ fn compare_place(
         // each side would be an empty frame, so only a decomposition's branches are boxed.
         groups: Vec::new(),
         table: None,
+        compare: Some(CompareRoute {
+            channel: shared_channel,
+        }),
     })
 }
 
@@ -3658,8 +3996,11 @@ mod tests {
             candidate_kinds(Some(MapKind::Fishbone), &two),
             vec![MapKind::Fishbone]
         );
-        // A decomposition is not only ever a tree: the ring and the table are costed beside it, so the
-        // geometry can keep a tall map on the screen without the answer being rewritten.
+        // A decomposition is not only ever a tree: the ring is costed beside it, so the geometry can keep
+        // a tall map on the screen without the answer being rewritten. A *table* is the reading of a wide
+        // level, not of any three branches: with the cells measured from their tier's smaller text a
+        // three-branch map costs narrower as a table than as a tree, so a font size would have silently
+        // changed the shape of the answer.
         let branches = parse_mindmap(
             "mindmap\n  root((Shop))\n    Front\n      Till\n      Queue\n    Back\n      Stock\n      Bins\n    Side\n      Sign\n      Door\n",
         )
@@ -3668,7 +4009,10 @@ mod tests {
         let costed = layout_kinds(None, None, &branches);
         assert!(costed.contains(&MapKind::Tree(Dir::Right)), "{costed:?}");
         assert!(costed.contains(&MapKind::Radial), "{costed:?}");
-        assert!(costed.contains(&MapKind::Grid), "{costed:?}");
+        assert!(
+            !costed.contains(&MapKind::Grid),
+            "a three-branch map is not a table: {costed:?}"
+        );
         // What indentation cannot say is still left to the answer.
         assert!(!costed.contains(&MapKind::Compare), "{costed:?}");
         assert!(!costed.contains(&MapKind::Fishbone), "{costed:?}");
@@ -3793,9 +4137,14 @@ mod tests {
         assert!(chosen.place.is_some(), "it found no place at all");
     }
 
-    /// A boundary is the map's ink with the group's alpha, whatever the colour was.
-    fn is_group_ink(color: &str) -> bool {
-        color.len() == 9 && color.ends_with(&format!("{GROUP_ALPHA:02x}"))
+    /// A zone is the map's ink at the zone's own alpha, whatever the colour was, and it carries no
+    /// outline: its stroke is fully transparent.
+    fn is_zone(shape: &Shape) -> bool {
+        shape
+            .fill
+            .as_deref()
+            .is_some_and(|fill| fill.len() == 9 && fill.ends_with(&format!("{ZONE_ALPHA:02x}")))
+            && shape.color.ends_with("00")
     }
 
     #[test]
@@ -3816,7 +4165,7 @@ mod tests {
         let boxes: Vec<Rect> = board
             .shapes
             .iter()
-            .filter(|shape| shape.kind == ShapeKind::Rect && is_group_ink(&shape.color))
+            .filter(|shape| shape.kind == ShapeKind::Rect && is_zone(shape))
             .map(Shape::bounds)
             .collect();
         // Two branches with children, two boxes; the root's own children are not boxed separately.
@@ -3909,10 +4258,7 @@ mod tests {
                 edge.points
             );
         }
-        assert!(
-            !board.shapes.iter().any(|shape| is_group_ink(&shape.color)),
-            "a ring has no groups"
-        );
+        assert!(!board.shapes.iter().any(is_zone), "a ring has no groups");
     }
 
     #[test]

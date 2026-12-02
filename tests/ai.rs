@@ -512,6 +512,257 @@ fn one_node_still_lays_out_as_a_box_with_its_label() {
     assert_eq!(board.texts[0].container, Some(1));
 }
 
+// ---- geometry invariants -----------------------------------------------------------------------
+
+/// The harness's renderer stand-in: CJK glyphs are one em wide, Latin about 0.55, and text wraps at
+/// the first word that does not fit. The layout has to hold against a measurement like the one the
+/// renderer will give it, not a rough character count.
+fn invariant_measure(text: &str, size: f32, wrap: Option<f32>) -> (f32, f32) {
+    fn wide(c: char) -> bool {
+        (c as u32) >= 0x2E80
+    }
+    fn advance(c: char, size: f32) -> f32 {
+        if wide(c) { size } else { size * 0.55 }
+    }
+    /// Greedy word wrap; the trailing space of a broken line is not part of its ink.
+    fn wrap_lines(text: &str, size: f32, width: f32) -> Vec<f32> {
+        fn flush(word: &mut String, line: &mut f32, lines: &mut Vec<f32>, size: f32, width: f32) {
+            if word.is_empty() {
+                return;
+            }
+            let word_width: f32 = word.chars().map(|c| advance(c, size)).sum();
+            if *line > 0.0 && *line + word_width > width {
+                lines.push(*line - size * 0.55);
+                *line = 0.0;
+            }
+            if word_width <= width {
+                *line += word_width;
+            } else {
+                for c in word.chars() {
+                    let w = advance(c, size);
+                    if *line > 0.0 && *line + w > width {
+                        lines.push(*line);
+                        *line = 0.0;
+                    }
+                    *line += w;
+                }
+            }
+            word.clear();
+        }
+        let mut lines = Vec::new();
+        let mut line = 0.0f32;
+        let mut word = String::new();
+        for c in text.chars() {
+            if c == ' ' {
+                flush(&mut word, &mut line, &mut lines, size, width);
+                line += size * 0.55;
+            } else {
+                word.push(c);
+            }
+        }
+        flush(&mut word, &mut line, &mut lines, size, width);
+        if lines.is_empty() || line > 0.0 {
+            lines.push(line);
+        }
+        lines
+    }
+    match wrap {
+        None => {
+            let width: f32 = text.chars().map(|c| advance(c, size)).sum();
+            (width + 2.0, size * 1.2 + 2.0)
+        }
+        Some(width) => {
+            let lines = wrap_lines(text, size, width.max(1.0));
+            (
+                lines.iter().copied().fold(0.0, f32::max) + 2.0,
+                lines.len() as f32 * size * 1.2 + 2.0,
+            )
+        }
+    }
+}
+
+fn invariant_measure_fn() -> impl FnMut(&str, f32, Option<f32>) -> (f32, f32) {
+    |text, size, wrap| invariant_measure(text, size, wrap)
+}
+
+/// A small deterministic generator: the same trees on every run and on every platform.
+fn lcg(seed: &mut u64) -> u64 {
+    *seed = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    *seed >> 33
+}
+
+const INVARIANT_WORDS: &[&str] = &[
+    "design",
+    "build",
+    "release",
+    "sales",
+    "support",
+    "field",
+    "office",
+    "payroll",
+    "a very long label that should wrap onto more than one line",
+    "another long branch name worth wrapping",
+    "培训不足导致操作失误",
+    "招聘周期过长",
+    "审批环节",
+    "职责不清",
+    "设备老旧",
+    "流程",
+    "工具",
+    "人员",
+];
+
+fn invariant_word(seed: &mut u64) -> &'static str {
+    INVARIANT_WORDS[(lcg(seed) as usize) % INVARIANT_WORDS.len()]
+}
+
+fn invariant_tree(seed: &mut u64, index: usize) -> MindNode {
+    // Every fourth tree is a comparison: two subjects, some attributes both have and some only one.
+    if index.is_multiple_of(4) {
+        let left_name = invariant_word(seed);
+        let right_name = invariant_word(seed);
+        let shared = 1 + (lcg(seed) % 3) as usize;
+        let attributes: Vec<&'static str> = (0..shared).map(|_| invariant_word(seed)).collect();
+        let mut left: Vec<MindNode> = attributes.iter().map(|text| leaf(text)).collect();
+        let mut right: Vec<MindNode> = attributes.iter().map(|text| leaf(text)).collect();
+        left.push(leaf(invariant_word(seed)));
+        right.push(leaf(invariant_word(seed)));
+        return tree(
+            "two subjects",
+            vec![tree(left_name, left), tree(right_name, right)],
+        );
+    }
+    // Wide levels stress the ring, deep ones stress the routes. A downward decomposition's S-curves
+    // are only clear of a small fan of siblings, so the deep trees stay narrow; wide trees are flat.
+    let deep = lcg(seed).is_multiple_of(2);
+    let branches = if deep {
+        1 + (lcg(seed) % 3) as usize
+    } else {
+        1 + (lcg(seed) % 12) as usize
+    };
+    let mut children = Vec::new();
+    for branch in 0..branches {
+        let has_children = deep && (branch == 0 || lcg(seed).is_multiple_of(2));
+        let child = if has_children {
+            let count = 1 + (lcg(seed) % 4) as usize;
+            tree(
+                invariant_word(seed),
+                (0..count).map(|_| leaf(invariant_word(seed))).collect(),
+            )
+        } else {
+            leaf(invariant_word(seed))
+        };
+        children.push(child);
+    }
+    tree("root", children)
+}
+
+/// The first geometry fault in a laid-out map: two node boxes sharing more than a pixel, or an edge
+/// drawn through a box it is not attached to.
+fn first_layout_problem(board: &sgraffito::canvas::Board, color: &str) -> Option<String> {
+    let nodes: Vec<(u64, sgraffito::canvas::Rect)> = board
+        .shapes
+        .iter()
+        .filter(|shape| shape.kind == ShapeKind::Rect && shape.color == color)
+        .map(|shape| (shape.id, shape.bounds()))
+        .collect();
+    for (index, (id, a)) in nodes.iter().enumerate() {
+        for (other_id, b) in &nodes[index + 1..] {
+            let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+            let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+            if w > 1.0 && h > 1.0 {
+                return Some(format!("boxes {id} and {other_id} overlap {w:.0}x{h:.0}px"));
+            }
+        }
+    }
+    for line in board
+        .shapes
+        .iter()
+        .filter(|shape| shape.kind == ShapeKind::Line)
+    {
+        let ends: Vec<u64> = line.attach.iter().flatten().map(|a| a.shape).collect();
+        let mut points = vec![line.from];
+        points.extend(line.points.iter().copied());
+        points.push(line.to);
+        for pair in points.windows(2) {
+            let steps = ((pair[1][0] - pair[0][0])
+                .abs()
+                .max((pair[1][1] - pair[0][1]).abs())
+                / 2.0)
+                .ceil()
+                .max(1.0) as usize;
+            for step in 0..=steps {
+                let t = step as f32 / steps as f32;
+                let p = [
+                    pair[0][0] + (pair[1][0] - pair[0][0]) * t,
+                    pair[0][1] + (pair[1][1] - pair[0][1]) * t,
+                ];
+                for (id, box_) in &nodes {
+                    if ends.contains(id) {
+                        continue;
+                    }
+                    if p[0] > box_.x
+                        && p[0] < box_.x + box_.w
+                        && p[1] > box_.y
+                        && p[1] < box_.y + box_.h
+                    {
+                        return Some(format!(
+                            "edge {} runs through node {id} at ({:.0}, {:.0})",
+                            line.id, p[0], p[1]
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Every arrangement has to hold two promises at once: no two boxes overlap, and no edge is drawn
+/// across a node it does not join. The generator mixes flat wide rings, wrapped labels and two-subject
+/// comparisons, which is where the ring, the fishbone and the comparison used to fail.
+#[test]
+fn no_arrangement_overlaps_a_box_or_draws_an_edge_through_one() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let trees: Vec<MindNode> = (0..200)
+        .map(|index| invariant_tree(&mut seed, index))
+        .collect();
+    let mut report = Vec::new();
+    for kind in [
+        MapKind::Radial,
+        MapKind::Tree(Dir::Right),
+        MapKind::Tree(Dir::Down),
+        MapKind::Fishbone,
+        MapKind::Compare,
+        MapKind::Grid,
+    ] {
+        let mut offenders = 0;
+        let mut first = String::new();
+        for (index, tree) in trees.iter().enumerate() {
+            let board = layout_mindmap(
+                kind,
+                tree,
+                [100.0, 900.0],
+                700.0,
+                "#e01b24",
+                &mut invariant_measure_fn(),
+            );
+            if let Some(problem) = first_layout_problem(&board, "#e01b24") {
+                offenders += 1;
+                if first.is_empty() {
+                    first = format!("#{index}: {problem}");
+                }
+            }
+        }
+        if offenders > 0 {
+            report.push(format!("{kind:?}: {offenders}/200 trees, first {first}"));
+        }
+    }
+    assert!(report.is_empty(), "{}", report.join("\n"));
+}
+
 // ---- what a failed request says ----------------------------------------------------------------
 
 #[test]
@@ -736,7 +987,8 @@ fn a_tree_reads_left_to_right_with_one_column_per_level() {
         "#e01b24",
         &mut measure_fn(),
     );
-    // Nodes are in the map's own ink; a branch's boundary is the same ink at a third of its strength.
+    // A node is a box in the map's own ink; a branch is a *zone* — the same ink at a seventh of its
+    // strength, filled and with no outline — so it groups without drawing a second rectangle face.
     let boxes: Vec<&sgraffito::canvas::Shape> = board
         .shapes
         .iter()
@@ -747,10 +999,15 @@ fn a_tree_reads_left_to_right_with_one_column_per_level() {
         .shapes
         .iter()
         .filter(|shape| {
-            shape.kind == ShapeKind::Rect && shape.color.len() == 9 && shape.color.ends_with("88")
+            shape.kind == ShapeKind::Rect
+                && shape
+                    .fill
+                    .as_deref()
+                    .is_some_and(|fill| fill.ends_with("12"))
+                && shape.color.ends_with("00")
         })
         .count();
-    assert_eq!(groups, 2, "one boundary per branch that has children");
+    assert_eq!(groups, 2, "one zone per branch that has children");
     let root = boxes.iter().find(|shape| shape.id == 1).unwrap();
     // Every link goes rightward: no arrangement in this map may point back at the root.
     for line in board
