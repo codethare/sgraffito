@@ -666,7 +666,27 @@ fn first_layout_problem(board: &sgraffito::canvas::Board, color: &str) -> Option
         .shapes
         .iter()
         .filter(|shape| shape.kind == ShapeKind::Rect && shape.color == color)
-        .map(|shape| (shape.id, shape.bounds()))
+        .map(|shape| {
+            // The box the line attaches to is the drawn geometry; `bounds()` is grown by the stroke
+            // slack, and an end sitting exactly on the border would read as one sitting inside it.
+            let (x0, x1) = (
+                shape.from[0].min(shape.to[0]),
+                shape.from[0].max(shape.to[0]),
+            );
+            let (y0, y1) = (
+                shape.from[1].min(shape.to[1]),
+                shape.from[1].max(shape.to[1]),
+            );
+            (
+                shape.id,
+                sgraffito::canvas::Rect {
+                    x: x0,
+                    y: y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                },
+            )
+        })
         .collect();
     for (index, (id, a)) in nodes.iter().enumerate() {
         for (other_id, b) in &nodes[index + 1..] {
@@ -683,9 +703,21 @@ fn first_layout_problem(board: &sgraffito::canvas::Board, color: &str) -> Option
         .filter(|shape| shape.kind == ShapeKind::Line)
     {
         let ends: Vec<u64> = line.attach.iter().flatten().map(|a| a.shape).collect();
+        // An edge leaves and enters the shapes it joins, so its path is held out of *every* box: a vertex
+        // a route left inside the node it attaches to used to draw a stub into the node's own middle and
+        // back out. The end points sit on the borders, so the boxes are read a pixel inside.
         let mut points = vec![line.from];
         points.extend(line.points.iter().copied());
         points.push(line.to);
+        for pair in points.windows(2) {
+            let gap = (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+            if gap < 1.0 {
+                return Some(format!(
+                    "edge {} has two vertices {gap:.2}px apart at ({:.0}, {:.0})",
+                    line.id, pair[0][0], pair[0][1]
+                ));
+            }
+        }
         for pair in points.windows(2) {
             let steps = ((pair[1][0] - pair[0][0])
                 .abs()
@@ -695,22 +727,29 @@ fn first_layout_problem(board: &sgraffito::canvas::Board, color: &str) -> Option
                 .max(1.0) as usize;
             for step in 0..=steps {
                 let t = step as f32 / steps as f32;
+                let _ = t;
                 let p = [
                     pair[0][0] + (pair[1][0] - pair[0][0]) * t,
                     pair[0][1] + (pair[1][1] - pair[0][1]) * t,
                 ];
                 for (id, box_) in &nodes {
-                    if ends.contains(id) {
-                        continue;
-                    }
-                    if p[0] > box_.x
-                        && p[0] < box_.x + box_.w
-                        && p[1] > box_.y
-                        && p[1] < box_.y + box_.h
+                    // An edge legitimately meets the border of the shape it joins, and the trace wanders a
+                    // couple of pixels over it; a route that kept a vertex on the way in sat tens of pixels
+                    // deep, so the border is read a few pixels in rather than exactly.
+                    let inset = if ends.contains(id) { 3.0 } else { 0.0 };
+                    if p[0] > box_.x + inset
+                        && p[0] < box_.x + box_.w - inset
+                        && p[1] > box_.y + inset
+                        && p[1] < box_.y + box_.h - inset
                     {
+                        let what = if ends.contains(id) {
+                            "runs"
+                        } else {
+                            "runs through"
+                        };
                         return Some(format!(
-                            "edge {} runs through node {id} at ({:.0}, {:.0})",
-                            line.id, p[0], p[1]
+                            "edge {} {what} node {id} at ({:.0}, {:.0}) between {:?} and {:?}; from {:?} to {:?}",
+                            line.id, p[0], p[1], pair[0], pair[1], line.from, line.to
                         ));
                     }
                 }

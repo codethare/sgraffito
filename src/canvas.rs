@@ -1866,6 +1866,8 @@ impl Shape {
     /// lands on the circle, not outside it.
     pub fn attachment_point(&self, attachment: Attachment) -> [f32; 2] {
         let (centre, half) = self.box_geometry();
+        // `at` is a direction in the box's own units — each component measured against its own half —
+        // so the point it names is on the box even when the box is not square.
         let local = [
             centre[0] + attachment.at[0] * half[0],
             centre[1] + attachment.at[1] * half[1],

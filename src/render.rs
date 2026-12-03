@@ -7180,10 +7180,15 @@ fn draw_shape_with(
         line_join: LineJoin::Round,
         ..Default::default()
     };
-    // The fill is the exact interior behind the outline, so the hand-drawn border can wobble over
-    // it without the colour spilling outside the shape the user drew.
+    // The fill follows the hand-drawn outline, not the machine path it was traced from: a fill laid on
+    // the exact curve shows a crisp second outline, one that the wobbling border only floats over.
+    let fill_path = if matches!(ink, Ink::Sketch(_)) {
+        sketch_fill_path(s, screen)
+    } else {
+        closed_shape_path(s, screen)
+    };
     if let Some(fill) = s.fill.as_deref()
-        && let Some(path) = closed_shape_path(s, screen)
+        && let Some(path) = fill_path
     {
         let c = parse_hex(fill);
         let mut inside = Paint::default();
@@ -7239,6 +7244,78 @@ fn fill_arrow_head(pixmap: &mut PixmapMut, s: &Shape, screen: Screen, paint: &Pa
             None,
         );
     }
+}
+
+/// The closed path a sketched shape's colour fills: its own outline as the *first* hand-drawn trace
+/// wanders it, in device pixels and turned with the shape. `None` for a line or arrow.
+fn sketch_fill_path(s: &Shape, screen: Screen) -> Option<tiny_skia::Path> {
+    let box_ = rect_of(s.from, s.to);
+    if box_.w.abs() < 1.0 || box_.h.abs() < 1.0 {
+        return None;
+    }
+    let canvas = match s.kind {
+        ShapeKind::Circle => sketch::ellipse_fill(
+            [box_.x + box_.w / 2.0, box_.y + box_.h / 2.0],
+            [box_.w / 2.0, box_.h / 2.0],
+            s.width,
+            s.seed(),
+        ),
+        ShapeKind::Rect => match s.roundness {
+            Some(kind) if kind >= 2 => {
+                let radius = rounded_rect_radius(box_, kind);
+                sketch::outline_fill(
+                    &sketch::rounded_rect_outline(box_, radius),
+                    s.width,
+                    s.seed(),
+                )
+            }
+            _ => sketch::closed_fill(
+                &[
+                    [box_.x, box_.y],
+                    [box_.x + box_.w, box_.y],
+                    [box_.x + box_.w, box_.y + box_.h],
+                    [box_.x, box_.y + box_.h],
+                ],
+                s.width,
+                s.seed(),
+            ),
+        },
+        ShapeKind::Diamond => {
+            let (cx, cy) = (box_.x + box_.w / 2.0, box_.y + box_.h / 2.0);
+            sketch::closed_fill(
+                &[
+                    [cx, box_.y],
+                    [box_.x + box_.w, cy],
+                    [cx, box_.y + box_.h],
+                    [box_.x, cy],
+                ],
+                s.width,
+                s.seed(),
+            )
+        }
+        ShapeKind::Line | ShapeKind::Arrow => return None,
+    };
+    if canvas.len() < 3 {
+        return None;
+    }
+    let mut pb = PathBuilder::new();
+    let first = screen.point(canvas[0]);
+    pb.move_to(first[0], first[1]);
+    for point in &canvas[1..] {
+        let point = screen.point(*point);
+        pb.line_to(point[0], point[1]);
+    }
+    pb.close();
+    let path = pb.finish()?;
+    if s.turn_angle() == 0.0 {
+        return Some(path);
+    }
+    let centre = screen.point(s.centre());
+    path.transform(Transform::from_rotate_at(
+        s.turn_angle().to_degrees(),
+        centre[0],
+        centre[1],
+    ))
 }
 
 /// The exact closed path of a circle, rectangle or diamond, turned about its centre. `None` for a

@@ -2044,6 +2044,10 @@ const FISH_STEP: f32 = 66.0;
 /// The most a fishbone's spacing is squeezed to fit the room it was given. Past this the boxes would
 /// collide: the causes are spaced by their own widths, so the layout stops when it would fold.
 const FISH_SQUEEZE_MIN: f32 = 0.62;
+
+/// How close a route vertex has to be to a node's border or to an edge's own end before it is a
+/// duplicate rather than a bend, in canvas pixels.
+const EDGE_TRIM_INSET: f32 = 1.0;
 const FISH_CHILD_GAP: f32 = 11.0;
 const FISH_ROW_GAP: f32 = 14.0;
 /// The gap kept between the shared column of a comparison and the two subject columns.
@@ -2077,6 +2081,11 @@ pub fn layout_mindmap(
 ) -> Board {
     let kind = fit_kind(kind, tree);
     let anchor = origin(kind, anchor, room);
+    if kind == MapKind::Fishbone {
+        let mut board = fishbone_fit(tree, anchor, room, color, measure);
+        trim_edge_ends(&mut board);
+        return board;
+    }
     let arrangement = match kind {
         MapKind::Grid => grid_place(tree, anchor, measure),
         MapKind::Radial => Arrangement {
@@ -2086,27 +2095,15 @@ pub fn layout_mindmap(
             compare: None,
         },
         MapKind::Tree(dir) => tree_place(tree, anchor, measure, dir),
-        MapKind::Fishbone => {
-            let full = fishbone_board(tree, anchor, color, measure, 1.0);
-            // A fishbone is as wide as its causes are apart, and a pinned arrangement cannot be swapped
-            // for a narrower one: the spacing itself gives, so three causes still fit the strip the card
-            // leaves instead of standing half of it under the panel.
-            let width = full.content_bounds().map_or(0.0, |box_| box_.w);
-            let fits = (2.0 * room).max(1.0);
-            if width <= fits {
-                return full;
-            }
-            let scale = (fits / width).clamp(FISH_SQUEEZE_MIN, 1.0);
-            return fishbone_board(tree, anchor, color, measure, scale);
-        }
         MapKind::Compare => compare_place(tree, anchor, measure).unwrap_or_else(|| Arrangement {
             nodes: radial_place(tree, anchor, measure),
             groups: Vec::new(),
             table: None,
             compare: None,
         }),
+        MapKind::Fishbone => unreachable!("the fishbone draws its own board"),
     };
-    match kind {
+    let mut board = match kind {
         MapKind::Grid => {
             let route = arrangement
                 .table
@@ -2129,6 +2126,136 @@ pub fn layout_mindmap(
             assemble_routed(&arrangement, color, measure, route)
         }
         MapKind::Fishbone => unreachable!("the fishbone draws its own board"),
+    };
+    trim_edge_ends(&mut board);
+    board
+}
+
+/// A fishbone at the widest spacing the room allows.
+fn fishbone_fit(
+    tree: &MindNode,
+    anchor: [f32; 2],
+    room: f32,
+    color: &str,
+    measure: &mut TextMeasure<'_>,
+) -> Board {
+    let full = fishbone_board(tree, anchor, color, measure, 1.0);
+    // A fishbone is as wide as its causes are apart, and a pinned arrangement cannot be swapped for a
+    // narrower one: the spacing itself gives, so three causes still fit the strip the card leaves
+    // instead of standing half of it under the panel.
+    let width = full.content_bounds().map_or(0.0, |box_| box_.w);
+    let fits = (2.0 * room).max(1.0);
+    if width <= fits {
+        return full;
+    }
+    let scale = (fits / width).clamp(FISH_SQUEEZE_MIN, 1.0);
+    fishbone_board(tree, anchor, color, measure, scale)
+}
+
+/// Drop what a route leaves inside the shape it attaches to, and vertices that sit on an end.
+///
+/// A route is built between node *centres* — that is what makes it independent of box sizes — and the
+/// attachment then moves the two ends out to the outlines. Any vertex the route left on the way out of a
+/// node stays behind, so the drawn edge runs from the border into the middle and back out: a stub drawn
+/// over the node's own fill, and a zero-length last segment wherever a route already aimed at the border.
+/// Neither can be right for an edge, so both go.
+fn trim_edge_ends(board: &mut Board) {
+    let nodes: Vec<Shape> = board
+        .shapes
+        .iter()
+        .filter(|shape| shape.kind.is_closed() && shape.id != 0)
+        .cloned()
+        .collect();
+    let box_of = |id: u64| {
+        nodes
+            .iter()
+            .find(|shape| shape.id == id)
+            .map(|shape| Rect::from_corners(shape.from, shape.to))
+    };
+    let inside =
+        |id: u64, point: [f32; 2]| box_of(id).is_some_and(|box_| box_.contains(point[0], point[1]));
+    for edge in board
+        .shapes
+        .iter_mut()
+        .filter(|shape| shape.kind == ShapeKind::Line)
+    {
+        // The route runs between node centres, so the vertices it left on the way out of a node sit
+        // inside that node — and one of them is what draws a stub into the node's middle and back out.
+        if let Some(attachment) = edge.attach[0] {
+            while edge
+                .points
+                .first()
+                .is_some_and(|point| inside(attachment.shape, *point))
+            {
+                edge.points.remove(0);
+            }
+        }
+        if let Some(attachment) = edge.attach[1] {
+            while edge
+                .points
+                .last()
+                .is_some_and(|point| inside(attachment.shape, *point))
+            {
+                edge.points.pop();
+            }
+        }
+        // With those gone the border the edge should meet is the one facing the vertex that is left:
+        // a border point that was chosen for a vertex since dropped is on the far side of the box, and
+        // the last stretch of the edge then crosses the node before stopping on its outline.
+        for (end, incoming) in [
+            (0usize, edge.points.first().copied()),
+            (1usize, edge.points.last().copied()),
+        ] {
+            let (Some(attachment), Some(incoming)) = (edge.attach[end], incoming) else {
+                continue;
+            };
+            let Some(target) = nodes.iter().find(|shape| shape.id == attachment.shape) else {
+                continue;
+            };
+            // Where the vertex's own direction crosses the border: the attachment convention is a
+            // direction measured against each half, so this point and the vertex lie on one ray out of
+            // the centre and the stretch between them stays outside the box.
+            let centre = target.centre();
+            let half = [
+                (target.from[0] - target.to[0]).abs() / 2.0,
+                (target.from[1] - target.to[1]).abs() / 2.0,
+            ];
+            let (dx, dy) = (incoming[0] - centre[0], incoming[1] - centre[1]);
+            let reach = [
+                if half[0] > f32::EPSILON {
+                    dx.abs() / half[0]
+                } else {
+                    0.0
+                },
+                if half[1] > f32::EPSILON {
+                    dy.abs() / half[1]
+                } else {
+                    0.0
+                },
+            ];
+            let m = reach[0].max(reach[1]);
+            if m <= f32::EPSILON {
+                continue;
+            }
+            let border = [centre[0] + dx / m, centre[1] + dy / m];
+            let mut attachment = attachment;
+            attachment.at = target.attachment_at(border).at;
+            edge.attach[end] = Some(attachment);
+            let point = target.attachment_point(attachment);
+            if end == 0 {
+                edge.from = point;
+            } else {
+                edge.to = point;
+            }
+        }
+        let (from, to) = (edge.from, edge.to);
+        let far = |point: &[f32; 2]| {
+            (point[0] - from[0]).hypot(point[1] - from[1]) > EDGE_TRIM_INSET
+                && (point[0] - to[0]).hypot(point[1] - to[1]) > EDGE_TRIM_INSET
+        };
+        edge.points.retain(far);
+        edge.points
+            .dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) <= EDGE_TRIM_INSET);
     }
 }
 

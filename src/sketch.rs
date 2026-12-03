@@ -251,6 +251,37 @@ pub fn closed(corners: &[[f32; 2]], width: f32, seed: u64) -> Vec<Seg> {
     segs
 }
 
+/// The polygon a closed shape's colour fills: one point per corner, each where the sides' *first*
+/// hand-drawn trace begins. Filling the machine-perfect corners instead leaves a crisp curve inside the
+/// wobbling border, which reads as a second outline; the fill has to stop on the border the reader sees.
+pub fn closed_fill(corners: &[[f32; 2]], width: f32, seed: u64) -> Vec<[f32; 2]> {
+    if corners.len() < 3 {
+        return Vec::new();
+    }
+    corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .take(corners.len())
+        .enumerate()
+        .filter_map(|(index, (from, to))| {
+            let len = (to[0] - from[0]).hypot(to[1] - from[1]);
+            let loose = wander(width, len);
+            let segs = trace(
+                *from,
+                *to,
+                width,
+                seed ^ EDGE_SALT.wrapping_mul(index as u64 + 1),
+                1.0,
+                loose * CLOSED_SPREAD,
+            );
+            match segs.first() {
+                Some(Seg::Move(point)) => Some(*point),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 const EDGE_SALT: u64 = 0x2545_f491_4f6c_dd1d;
 
 /// How far the two traces of a closed shape's side are displaced to either side of it, as a share of the
@@ -265,44 +296,61 @@ const CLOSED_SPREAD: f32 = 0.5;
 /// Running one spline through nine jittered points instead (Rough.js's sampling) bulges a large oval
 /// outside the element's bounds.
 pub fn ellipse(centre: [f32; 2], radii: [f32; 2], width: f32, seed: u64) -> Vec<Seg> {
-    let (rx, ry) = (radii[0].abs(), radii[1].abs());
-    if rx <= f32::EPSILON && ry <= f32::EPSILON {
+    if radii[0].abs() <= f32::EPSILON && radii[1].abs() <= f32::EPSILON {
         return Vec::new();
     }
-    let offset = wander(width, 2.0 * rx.max(ry));
     let mut segs = Vec::with_capacity(SKETCH_OVAL_STEPS * 4);
     for pass in 0..2u64 {
-        let amount = if pass == 0 {
-            offset
-        } else {
-            offset * SKETCH_SECOND_PASS
-        };
-        let mut rng = Rng::new(seed ^ PASS_SALT[pass as usize]);
-        let phase = [rng.unit() * TAU, rng.unit() * TAU];
-        let drift = [
-            rng.bipolar(amount * SKETCH_OVAL_DRIFT),
-            rng.bipolar(amount * SKETCH_OVAL_DRIFT),
-        ];
-        let samples: Vec<[f32; 2]> = (0..SKETCH_OVAL_STEPS)
-            .map(|step| {
-                let angle = step as f32 / SKETCH_OVAL_STEPS as f32 * TAU;
-                let wobble = SKETCH_OVAL_HARMONICS
-                    .iter()
-                    .zip(phase)
-                    .map(|((harmonic, amplitude), phase)| {
-                        amplitude * (harmonic * angle + phase).sin()
-                    })
-                    .sum::<f32>();
-                let wander = amount * wobble;
-                [
-                    centre[0] + drift[0] + (rx + wander) * angle.cos(),
-                    centre[1] + drift[1] + (ry + wander) * angle.sin(),
-                ]
-            })
-            .collect();
-        segs.extend(ring(&samples));
+        segs.extend(ring(&oval_samples(centre, radii, width, seed, pass)));
     }
     segs
+}
+
+/// The polygon a circle's or oval's colour fills: the same loop the first trace runs around.
+pub fn ellipse_fill(centre: [f32; 2], radii: [f32; 2], width: f32, seed: u64) -> Vec<[f32; 2]> {
+    if radii[0].abs() <= f32::EPSILON && radii[1].abs() <= f32::EPSILON {
+        return Vec::new();
+    }
+    oval_samples(centre, radii, width, seed, 0)
+}
+
+/// The samples one pass of `ellipse` traces: the oval's radius wandering with two harmonics of the
+/// angle, and its centre drifting a little.
+fn oval_samples(
+    centre: [f32; 2],
+    radii: [f32; 2],
+    width: f32,
+    seed: u64,
+    pass: u64,
+) -> Vec<[f32; 2]> {
+    let (rx, ry) = (radii[0].abs(), radii[1].abs());
+    let offset = wander(width, 2.0 * rx.max(ry));
+    let amount = if pass == 0 {
+        offset
+    } else {
+        offset * SKETCH_SECOND_PASS
+    };
+    let mut rng = Rng::new(seed ^ PASS_SALT[pass as usize]);
+    let phase = [rng.unit() * TAU, rng.unit() * TAU];
+    let drift = [
+        rng.bipolar(amount * SKETCH_OVAL_DRIFT),
+        rng.bipolar(amount * SKETCH_OVAL_DRIFT),
+    ];
+    (0..SKETCH_OVAL_STEPS)
+        .map(|step| {
+            let angle = step as f32 / SKETCH_OVAL_STEPS as f32 * TAU;
+            let wobble = SKETCH_OVAL_HARMONICS
+                .iter()
+                .zip(phase)
+                .map(|((harmonic, amplitude), phase)| amplitude * (harmonic * angle + phase).sin())
+                .sum::<f32>();
+            let wander = amount * wobble;
+            [
+                centre[0] + drift[0] + (rx + wander) * angle.cos(),
+                centre[1] + drift[1] + (ry + wander) * angle.sin(),
+            ]
+        })
+        .collect()
 }
 
 const TAU: f32 = std::f32::consts::TAU;
@@ -352,24 +400,45 @@ pub fn outline(samples: &[[f32; 2]], width: f32, seed: u64) -> Vec<Seg> {
     let offset = wander(width, (max_x - min_x).max(max_y - min_y));
     let mut segs = Vec::with_capacity(samples.len() * 2 + 2);
     for pass in 0..2u64 {
-        let amount = if pass == 0 {
-            offset
-        } else {
-            offset * SKETCH_SECOND_PASS
-        };
-        let mut rng = Rng::new(seed ^ PASS_SALT[pass as usize]);
-        let jittered: Vec<[f32; 2]> = samples
-            .iter()
-            .map(|sample| {
-                [
-                    sample[0] + rng.bipolar(amount),
-                    sample[1] + rng.bipolar(amount),
-                ]
-            })
-            .collect();
-        segs.extend(ring(&jittered));
+        segs.extend(ring(&outline_samples(samples, offset, seed, pass)));
     }
     segs
+}
+
+/// The polygon a rounded shape's colour fills: the same loop the first trace runs around.
+pub fn outline_fill(samples: &[[f32; 2]], width: f32, seed: u64) -> Vec<[f32; 2]> {
+    if samples.len() < 2 {
+        return Vec::new();
+    }
+    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+    for sample in samples {
+        min_x = min_x.min(sample[0]);
+        max_x = max_x.max(sample[0]);
+        min_y = min_y.min(sample[1]);
+        max_y = max_y.max(sample[1]);
+    }
+    let offset = wander(width, (max_x - min_x).max(max_y - min_y));
+    outline_samples(samples, offset, seed, 0)
+}
+
+/// One pass of `outline`: the samples moved by the pen's wander.
+fn outline_samples(samples: &[[f32; 2]], offset: f32, seed: u64, pass: u64) -> Vec<[f32; 2]> {
+    let amount = if pass == 0 {
+        offset
+    } else {
+        offset * SKETCH_SECOND_PASS
+    };
+    let mut rng = Rng::new(seed ^ PASS_SALT[pass as usize]);
+    samples
+        .iter()
+        .map(|sample| {
+            [
+                sample[0] + rng.bipolar(amount),
+                sample[1] + rng.bipolar(amount),
+            ]
+        })
+        .collect()
 }
 
 /// The outline of a rectangle whose four corners are arcs of `radius`, walked clockwise from the end

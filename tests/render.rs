@@ -5419,3 +5419,97 @@ fn the_card_has_no_dark_rim() {
         at(centre.0, centre.1)
     );
 }
+
+/// The outline samples of an unrotated stadium, with the direction each one faces outward: a
+/// straight run between the two semicircular caps.
+fn stadium_rim(w: f32, h: f32, count: usize) -> Vec<([f32; 2], [f32; 2])> {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let r = h / 2.0;
+    let run = w - h;
+    let perimeter = 2.0 * run + 2.0 * PI * r;
+    (0..count)
+        .map(|step| {
+            let mut along = step as f32 / count as f32 * perimeter;
+            if along < run {
+                return ([r + along, 0.0], [0.0, -1.0]);
+            }
+            along -= run;
+            if along < PI * r {
+                let angle = -FRAC_PI_2 + along / r;
+                return (
+                    [r + run + r * angle.cos(), r + r * angle.sin()],
+                    [angle.cos(), angle.sin()],
+                );
+            }
+            along -= PI * r;
+            if along < run {
+                return ([r + run - along, h], [0.0, 1.0]);
+            }
+            along -= run;
+            let angle = FRAC_PI_2 + along / r;
+            (
+                [r + r * angle.cos(), r + r * angle.sin()],
+                [angle.cos(), angle.sin()],
+            )
+        })
+        .collect()
+}
+
+/// A capsule's colour has to be laid under the border the reader sees, not under the machine curve it
+/// was traced from: a fill on the exact outline leaves a crisp edge floating inside the wobbling
+/// stroke, which reads as a second outline — the capsule looked like it was drawn twice.
+#[test]
+fn a_capsules_fill_follows_the_hand_drawn_outline() {
+    let (w, h) = (300u32, 160u32);
+    let mut buf = buffer(w, h);
+    let mut board = ann(vec![], vec![]);
+    board.shapes.push(Shape {
+        kind: ShapeKind::Rect,
+        // The stroke is invisible: this measures the fill's own silhouette, not the border over it.
+        color: "#ff000000".into(),
+        width: 2.4,
+        from: [40.0, 40.0],
+        to: [240.0, 100.0],
+        rotate: 0.0,
+        id: 1,
+        points: Vec::new(),
+        roundness: Some(3),
+        attach: [None, None],
+        fill: Some("#00ff0042".into()),
+    });
+    Renderer::new().render(
+        &mut buf,
+        w,
+        h,
+        1.0,
+        View::default(),
+        &board,
+        &Overlay::default(),
+        None,
+    );
+    DamageRegion::All.swap_rb(&mut buf, w, h);
+    let green = |x: i32, y: i32| {
+        let i = ((y as u32 * w + x as u32) * 4) as usize;
+        buf[i + 1] > 20
+    };
+    let mut farthest = 0.0f32;
+    for (rim, normal) in stadium_rim(200.0, 60.0, 240) {
+        let (px, py) = (rim[0] + 40.0, rim[1] + 40.0);
+        let mut reach = 0.0f32;
+        for step in 0..=16 {
+            let t = step as f32 * 0.5;
+            if green(
+                (px + normal[0] * t).round() as i32,
+                (py + normal[1] * t).round() as i32,
+            ) {
+                reach = t;
+            }
+        }
+        farthest = farthest.max(reach);
+    }
+    assert!(
+        (1.5..=5.0).contains(&farthest),
+        "the fill reaches {farthest:.2} px past the exact capsule: under 1.5 it is the machine curve \
+         (a crisp edge inside the stroke), over 5 it spills"
+    );
+}
