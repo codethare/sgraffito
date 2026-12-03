@@ -80,6 +80,7 @@ fn sample() -> Doc {
                 id: 1,
                 attach: [None, None],
                 fill: None,
+                exact: false,
             }],
             notes: vec![],
         },
@@ -280,6 +281,30 @@ fn a_turned_shape_survives_the_round_trip_and_an_old_file_loads_upright() {
     let old = store::load(&p);
     assert_eq!(old.boards["old"].shapes[0].rotate, 0.0);
     assert_eq!(old.boards["old"].shapes[0].outline()[0], [0.0, 0.0]);
+}
+
+#[test]
+fn a_figure_survives_the_round_trip_and_old_files_stay_hand_drawn() {
+    let dir = tmpdir("shape-figure");
+    let p = dir.join("annotations.json");
+    let mut doc = sample();
+    store::save(&p, &doc).unwrap();
+    // A hand-drawn shape writes no key at all, so every board saved before the flag existed is written
+    // back byte for byte rather than gaining a false on each shape.
+    let plain = serde_json::to_value(&doc).unwrap();
+    assert!(plain["boards"]["eDP-1"]["shapes"][0].get("exact").is_none());
+
+    doc.boards.get_mut("eDP-1").unwrap().shapes[0].exact = true;
+    store::save(&p, &doc).unwrap();
+    assert!(store::load(&p).boards["eDP-1"].shapes[0].exact);
+
+    // A file written before the flag existed has no key at all: its shapes stay hand-drawn.
+    std::fs::write(
+        &p,
+        r##"{"version":6,"boards":{"old":{"shapes":[{"kind":"rect","color":"#ffffff","width":2.0,"from":[0.0,0.0],"to":[10.0,10.0]}]}}}"##,
+    )
+    .unwrap();
+    assert!(!store::load(&p).boards["old"].shapes[0].exact);
 }
 
 #[test]
@@ -625,6 +650,7 @@ fn stepping_a_selection_steps_its_widths_and_text_sizes() {
             id: 0,
             attach: [None, None],
             fill: None,
+            exact: false,
         }],
         notes: vec![Note {
             x: 10.0,
@@ -966,6 +992,7 @@ fn connector_attachments_survive_the_round_trip() {
         id: 0,
         attach: [None, None],
         fill: None,
+        exact: false,
     });
     let target = board.shapes[0].id;
     board.add_shape(Shape {
@@ -986,6 +1013,7 @@ fn connector_attachments_survive_the_round_trip() {
             None,
         ],
         fill: None,
+        exact: false,
     });
     doc.boards.insert("a".into(), board);
     store::save(&path, &doc).unwrap();

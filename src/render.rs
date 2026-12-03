@@ -6564,6 +6564,7 @@ fn draw_icon(
                 id: 0,
                 attach: [None, None],
                 fill: None,
+                exact: false,
             },
             icon_screen,
             Ink::Precise,
@@ -7170,6 +7171,9 @@ fn draw_shape_with(
     if s.is_empty() {
         return;
     }
+    // A figure keeps the geometry's own edges. The AI tool's map is drawn this way: it is read for the
+    // structure the model answered with, and a hand trace over a diagram only makes it harder to read.
+    let ink = if s.exact { Ink::Precise } else { ink };
     let c = parse_hex(&s.color);
     let mut paint = Paint::default();
     paint.set_color_rgba8(c[0], c[1], c[2], c[3]);
@@ -8279,6 +8283,7 @@ mod tests {
             id: 7,
             attach: [None, None],
             fill: None,
+            exact: false,
         };
         let mut ann = Board::default();
         ann.add_shape(target.clone());
@@ -8301,6 +8306,7 @@ mod tests {
                     None,
                 ],
                 fill: None,
+                exact: false,
             }),
             ..Default::default()
         };
@@ -8355,6 +8361,7 @@ mod tests {
                 None,
             ],
             fill: None,
+            exact: false,
         };
         let overlay = Overlay {
             connectors: vec![LiveConnector::Shape(ItemId::Shape(0), connector.clone())],
@@ -9596,6 +9603,7 @@ mod tests {
             id: 0,
             attach: [None, None],
             fill: None,
+            exact: false,
         };
         let mut renderer = Renderer::new();
         let stored = Board {

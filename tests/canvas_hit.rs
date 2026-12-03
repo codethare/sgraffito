@@ -600,6 +600,7 @@ fn shape(kind: ShapeKind, from: [f32; 2], to: [f32; 2]) -> Shape {
         id: 0,
         attach: [None, None],
         fill: None,
+        exact: false,
     }
 }
 
@@ -947,6 +948,7 @@ fn a_connector_follows_a_turned_shape_and_keeps_its_local_attachment() {
             None,
         ],
         fill: None,
+        exact: false,
     });
     assert_eq!(board.shapes[1].from, [50.0, 0.0]);
 
@@ -1816,6 +1818,7 @@ fn the_selection_walk_visits_every_kind_in_document_order() {
             id: 0,
             attach: [None, None],
             fill: None,
+            exact: false,
         }],
         notes: vec![sgraffito::canvas::Note::new(
             0.0,
@@ -1872,6 +1875,7 @@ fn the_walk_wraps_backwards_and_steps_from_a_marquee() {
             id: 0,
             attach: [None, None],
             fill: None,
+            exact: false,
         }],
         notes: vec![Note::new(0.0, 0.0, "#ffffff", "2026/01/01".into())],
     };
@@ -2256,6 +2260,7 @@ fn a_connector_snaps_to_a_shape_and_follows_both_endpoints() {
         id: 0,
         attach: [Some(left), Some(right)],
         fill: None,
+        exact: false,
     };
     board.add_shape(connector);
     let connector_id = board.shapes[2].id;
@@ -2316,6 +2321,7 @@ fn a_shape_id_is_unique_and_connectors_are_remapped_on_a_copy() {
             None,
         ],
         fill: None,
+        exact: false,
     });
     let items = [ItemId::Shape(0), ItemId::Shape(1)];
     let (copies, _) = board.duplicate(&items);
@@ -2365,6 +2371,7 @@ fn a_moved_shape_snaps_to_a_free_connector_end() {
         id: 0,
         attach: [None, None],
         fill: None,
+        exact: false,
     });
     // The free end sits on the rect's right edge. A 10 px drag puts the end just inside the
     // outline, within the magnetic radius: the shape is pulled back onto the end and the link is
@@ -2737,6 +2744,7 @@ fn an_attached_connector_stays_on_the_outline_through_moves_scales_turns_and_cop
             None,
         ],
         fill: None,
+        exact: false,
     });
 
     let on_outline = |board: &Board| {
@@ -2826,6 +2834,7 @@ fn a_reverse_snap_to_a_circle_puts_the_joint_on_the_rim() {
         id: 0,
         attach: [None, None],
         fill: None,
+        exact: false,
     });
 
     let snap = board

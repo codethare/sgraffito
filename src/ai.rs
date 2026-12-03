@@ -2927,6 +2927,7 @@ fn push_group(board: &mut Board, id: u64, rect: Rect, color: &str) {
         roundness: Some(ZONE_ROUNDNESS),
         attach: [None, None],
         fill: Some(at_alpha(color, ZONE_ALPHA)),
+        exact: true,
     });
 }
 
@@ -2979,6 +2980,7 @@ fn push_edge(
             }),
         ],
         fill: None,
+        exact: false,
     });
 }
 
@@ -3002,6 +3004,8 @@ fn push_node(board: &mut Board, node: &Placed, color: &str, measure: &mut TextMe
         roundness: Some(tier.roundness),
         attach: [None, None],
         fill: (tier.fill_alpha > 0).then(|| at_alpha(color, tier.fill_alpha)),
+        // The map's frames are a figure: the reader is reading the structure, not a sketch of it.
+        exact: true,
     });
     let wrap = (node.size[0] - 2.0 * NODE_PADDING).max(1.0);
     let (width, height) = measure(&node.text, tier.text, Some(wrap));
@@ -3594,6 +3598,7 @@ fn fishbone_board(
             None,
         ],
         fill: None,
+        exact: false,
     });
     next += 1;
     for (index, cause) in tree.children.iter().enumerate() {
@@ -3627,6 +3632,7 @@ fn fishbone_board(
                 }),
             ],
             fill: None,
+            exact: false,
         });
         next += 1;
         push_node(
@@ -4180,6 +4186,7 @@ mod tests {
                 }),
             ],
             fill: None,
+            exact: false,
         };
         let mut board = Board::default();
         // Two edges that cross in the middle.

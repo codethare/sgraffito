@@ -570,6 +570,10 @@ impl ShapeKind {
 
 /// Whether a serde field is the default zero, so a file written before it existed stays byte-for-byte
 /// the same when it is written again.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn is_zero(value: &f32) -> bool {
     *value == 0.0
 }
@@ -610,6 +614,11 @@ pub struct Shape {
     /// The colour inside a closed shape, set by the bucket. `None` leaves the inside clear.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<String>,
+    /// Whether the outline is a figure — the geometry's own edges, no hand trace. The AI tool's map is
+    /// a figure: it is read for the structure the model answered with, not sketched with the pen. Every
+    /// shape drawn by hand leaves this false, and a file written before the flag existed loads the same.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exact: bool,
 }
 
 /// An item the eraser hit.

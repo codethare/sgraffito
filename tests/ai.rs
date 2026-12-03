@@ -802,6 +802,43 @@ fn no_arrangement_overlaps_a_box_or_draws_an_edge_through_one() {
     assert!(report.is_empty(), "{}", report.join("\n"));
 }
 
+/// The AI tool's map is a figure, not a sketch: its frames are drawn exactly, so a reader sees the
+/// structure the model answered with rather than the pen it would have been drawn with. Its edges stay
+/// hand-drawn, because they are the annotation the reader follows from one frame to the next.
+#[test]
+fn an_ai_map_draws_its_frames_as_figures() {
+    for kind in [
+        MapKind::Radial,
+        MapKind::Tree(Dir::Right),
+        MapKind::Tree(Dir::Down),
+        MapKind::Fishbone,
+        MapKind::Compare,
+        MapKind::Grid,
+    ] {
+        let board = layout_mindmap(
+            kind,
+            &tree(
+                "Root",
+                vec![
+                    tree("A", vec![leaf("a1"), leaf("a2")]),
+                    tree("B", vec![leaf("b1")]),
+                ],
+            ),
+            [100.0, 500.0],
+            400.0,
+            "#e01b24",
+            &mut invariant_measure_fn(),
+        );
+        for shape in &board.shapes {
+            if shape.kind == ShapeKind::Line {
+                assert!(!shape.exact, "{kind:?} draws an edge as a figure");
+            } else {
+                assert!(shape.exact, "{kind:?} sketches a frame: {shape:?}");
+            }
+        }
+    }
+}
+
 // ---- what a failed request says ----------------------------------------------------------------
 
 #[test]

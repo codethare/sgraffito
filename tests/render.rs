@@ -1746,6 +1746,7 @@ fn the_default_view_draws_what_no_view_drew() {
             id: 0,
             attach: [None, None],
             fill: None,
+            exact: false,
         }],
         notes: vec![],
     };
@@ -2599,6 +2600,7 @@ fn a_shape_is_drawn_as_a_hand_drawn_outline() {
             id: 0,
             attach: [None, None],
             fill: None,
+            exact: false,
         }],
         notes: vec![],
     };
@@ -2639,6 +2641,7 @@ fn rect_shape(from: [f32; 2], to: [f32; 2]) -> Shape {
         id: 0,
         attach: [None, None],
         fill: None,
+        exact: false,
     }
 }
 
@@ -2894,6 +2897,7 @@ fn two_elements_sharing_a_segment_draw_the_same_wobble_there() {
         id: 0,
         attach: [None, None],
         fill: None,
+        exact: false,
     };
     // Different colours give the two elements different element seeds, so only a seed derived from
     // the shared segment's own endpoints can make the shared trace agree.
@@ -4252,6 +4256,7 @@ fn a_bound_label_wraps_and_centres_inside_each_closed_container() {
             id: 7,
             attach: [None, None],
             fill: None,
+            exact: false,
         };
         let item = TextItem {
             x: 0.0,
@@ -4321,6 +4326,7 @@ fn linear_edit_mode_promotes_interior_vertices() {
         id: 1,
         attach: [None, None],
         fill: None,
+        exact: false,
     };
     let board = Board {
         shapes: vec![line],
@@ -4362,6 +4368,7 @@ fn a_rounded_line_curves_through_the_bend() {
         id: 1,
         attach: [None, None],
         fill: None,
+        exact: false,
     };
     let draw = |roundness| {
         let board = Board {
@@ -4411,6 +4418,7 @@ fn a_selected_line_keeps_the_frame_and_rotation_handle() {
         id: 1,
         attach: [None, None],
         fill: None,
+        exact: false,
     };
     let board = Board {
         shapes: vec![line],
@@ -5455,6 +5463,77 @@ fn stadium_rim(w: f32, h: f32, count: usize) -> Vec<([f32; 2], [f32; 2])> {
         .collect()
 }
 
+/// A frame the AI tool answers with is a figure: its outline and its fill are the geometry's own, with
+/// none of the hand's wander, so a map reads as a diagram instead of as a sketch of one.
+#[test]
+fn an_exact_capsule_keeps_the_machine_outline() {
+    let (w, h) = (300u32, 160u32);
+    let mut buf = buffer(w, h);
+    let mut board = ann(vec![], vec![]);
+    board.shapes.push(Shape {
+        kind: ShapeKind::Rect,
+        color: "#ff0000".into(),
+        width: 2.4,
+        from: [40.0, 40.0],
+        to: [240.0, 100.0],
+        rotate: 0.0,
+        id: 1,
+        points: Vec::new(),
+        roundness: Some(3),
+        attach: [None, None],
+        fill: Some("#00ff0042".into()),
+        exact: true,
+    });
+    Renderer::new().render(
+        &mut buf,
+        w,
+        h,
+        1.0,
+        View::default(),
+        &board,
+        &Overlay::default(),
+        None,
+    );
+    DamageRegion::All.swap_rb(&mut buf, w, h);
+    let pixel = |x: i32, y: i32| {
+        let i = ((y as u32 * w + x as u32) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    // The fill is the exact capsule: it never leaves the analytic rim by more than the antialias. A
+    // fill laid under a hand-drawn border reaches about two and a half pixels out.
+    let green = |x: i32, y: i32| pixel(x, y)[1] > 20;
+    let mut farthest = 0.0f32;
+    for (rim, normal) in stadium_rim(200.0, 60.0, 240) {
+        let (px, py) = (rim[0] + 40.0, rim[1] + 40.0);
+        for step in 0..=8 {
+            let t = step as f32 * 0.5;
+            if green(
+                (px + normal[0] * t).round() as i32,
+                (py + normal[1] * t).round() as i32,
+            ) {
+                farthest = farthest.max(t);
+            }
+        }
+    }
+    assert!(
+        farthest <= 1.5,
+        "an exact capsule's fill leaves the analytic rim by {farthest:.2} px"
+    );
+    // Its border is the geometry's own too: over the straight top run, the ink stops where a 2.4 px
+    // stroke ends, where a traced border wanders a couple of pixels further on some columns.
+    for x in 90..=190 {
+        let mut top = 40;
+        while pixel(x, top - 1)[3] >= 128 {
+            top -= 1;
+        }
+        assert!(
+            40 - top <= 2,
+            "the border reaches {} px above the rim at x={x}",
+            40 - top
+        );
+    }
+}
+
 /// A capsule's colour has to be laid under the border the reader sees, not under the machine curve it
 /// was traced from: a fill on the exact outline leaves a crisp edge floating inside the wobbling
 /// stroke, which reads as a second outline — the capsule looked like it was drawn twice.
@@ -5476,6 +5555,7 @@ fn a_capsules_fill_follows_the_hand_drawn_outline() {
         roundness: Some(3),
         attach: [None, None],
         fill: Some("#00ff0042".into()),
+        exact: false,
     });
     Renderer::new().render(
         &mut buf,
