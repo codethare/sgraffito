@@ -2004,16 +2004,10 @@ const RING_GAP: f32 = 28.0;
 /// The gap between the columns of a tree, and between the rows of one.
 const TREE_COLUMN_GAP: f32 = 44.0;
 const TREE_ROW_GAP: f32 = 22.0;
-/// How far a branch's boundary stands off the nodes it holds, and how much room its title keeps above
-/// them: the title is a node of its own, standing inside the boundary's top edge.
+/// How much room a branch keeps around the nodes it holds, and above the title that names it: the title
+/// is a node of its own, standing ahead of what hangs from it.
 const GROUP_PADDING: f32 = 18.0;
 const GROUP_TITLE_GAP: f32 = 10.0;
-const GROUP_STROKE: f32 = 1.5;
-/// A branch is a *zone*, not a frame: a filled rounded backdrop with no outline. A faint stroke framed a
-/// group like a table cell — a second rectangle face competing with the nodes; a soft area groups without
-/// drawing a line the eye has to read as geometry.
-const ZONE_ALPHA: u8 = 0x12;
-const ZONE_ROUNDNESS: u8 = 2;
 /// Edges are drawn through their bends as a smooth curve: Excalidraw's proportional roundness.
 const EDGE_ROUNDNESS: u8 = 2;
 /// How much one axis has to dominate the other before an edge is routed as an elbow rather than a
@@ -2090,14 +2084,12 @@ pub fn layout_mindmap(
         MapKind::Grid => grid_place(tree, anchor, measure),
         MapKind::Radial => Arrangement {
             nodes: radial_place(tree, anchor, measure),
-            groups: Vec::new(),
             table: None,
             compare: None,
         },
         MapKind::Tree(dir) => tree_place(tree, anchor, measure, dir),
         MapKind::Compare => compare_place(tree, anchor, measure).unwrap_or_else(|| Arrangement {
             nodes: radial_place(tree, anchor, measure),
-            groups: Vec::new(),
             table: None,
             compare: None,
         }),
@@ -2259,13 +2251,9 @@ fn trim_edge_ends(board: &mut Board) {
     }
 }
 
-/// A laid-out map: its nodes, and the boxes that group a branch, drawn behind everything.
+/// A laid-out map: its nodes, and the channels its edges run in.
 struct Arrangement {
     nodes: Vec<Placed>,
-    /// One box per first-level branch that has children: the branch's own node stands inside its top
-    /// edge as the title, and its descendants fill the rest. Nothing is stored about a group beyond the
-    /// box: the title is a node like any other, so it moves, labels and attaches like one.
-    groups: Vec<Rect>,
     /// The channels a table's edges run in, when this arrangement is a table.
     table: Option<TableRoute>,
     /// Where a comparison's shared column is joined, when this arrangement is a comparison.
@@ -2856,11 +2844,6 @@ fn assemble_routed(
     let mut board = Board::default();
     let placed = &arrangement.nodes;
     let mut next = placed.iter().map(|node| node.id).max().unwrap_or(0) + 1;
-    // The group boxes go down first: an edge belongs over its branch's boundary, and a node over both.
-    for group in &arrangement.groups {
-        push_group(&mut board, next, *group, color);
-        next += 1;
-    }
     for node in placed {
         for parent_id in &node.parents {
             let Some(parent) = placed.iter().find(|other| other.id == *parent_id) else {
@@ -2909,26 +2892,6 @@ fn assemble_routed(
     // outlines. This is the same call the document makes when it loads a board.
     board.sync_connectors();
     board
-}
-
-/// A group's boundary: a thin rectangle behind its branch, in the ink the map is drawn in but faint, so it
-/// reads as a boundary rather than as another node.
-fn push_group(board: &mut Board, id: u64, rect: Rect, color: &str) {
-    board.shapes.push(Shape {
-        kind: ShapeKind::Rect,
-        // No outline at all: the zone is the fill, and the colour it is filled with is the pen's own.
-        color: at_alpha(color, 0),
-        width: GROUP_STROKE,
-        from: [rect.x, rect.y],
-        to: [rect.x + rect.w, rect.y + rect.h],
-        rotate: 0.0,
-        id,
-        points: Vec::new(),
-        roundness: Some(ZONE_ROUNDNESS),
-        attach: [None, None],
-        fill: Some(at_alpha(color, ZONE_ALPHA)),
-        exact: true,
-    });
 }
 
 /// `#rrggbb` at `alpha` of its strength; a colour that already carries an alpha keeps its own hue.
@@ -3069,7 +3032,6 @@ fn grid_place(tree: &MindNode, anchor: [f32; 2], measure: &mut TextMeasure<'_>) 
                 size: root_size,
                 text: tree.text.clone(),
             }],
-            groups: Vec::new(),
             table: None,
             compare: None,
         };
@@ -3099,7 +3061,6 @@ fn grid_place(tree: &MindNode, anchor: [f32; 2], measure: &mut TextMeasure<'_>) 
     let left = anchor[0] - grid_w / 2.0;
     let channel = left - TABLE_CHANNEL;
     let mut placed = Vec::new();
-    let mut groups = Vec::new();
     let mut next = 2u64;
     placed.push(Placed {
         id: 1,
@@ -3142,17 +3103,15 @@ fn grid_place(tree: &MindNode, anchor: [f32; 2], measure: &mut TextMeasure<'_>) 
             next += 1;
             child_top += size[1] + TREE_ROW_GAP;
         }
-        // A leaf branch is a cell title with nothing under it: there is no boundary to draw.
+        // A leaf branch is a cell title with nothing under it: there is nothing to head.
         if !cell.children.is_empty()
             && let Some(descent) = union_of(&placed, first_child, next - 1)
-            && let Some(box_) = box_branch(&mut placed, title_id, descent, Dir::Down)
         {
-            groups.push(box_);
+            head_branch(&mut placed, title_id, descent, Dir::Down);
         }
     }
     Arrangement {
         nodes: placed,
-        groups,
         table: Some(TableRoute {
             channel,
             bus,
@@ -3310,9 +3269,10 @@ fn ring(
 
 /// 分解: one column per level, read left to right, each parent centred on the band its children occupy.
 ///
-/// A first-level branch that has children becomes a group: its descendants are boxed, and the branch's
-/// own node stands inside the box's top edge as the title. The band that title stands in is reserved
-/// while the branches are spaced, so a box never grows into the branch above it.
+/// A first-level branch that has children is headed by its own node: the title takes a band of its own,
+/// ahead of the nodes it names, and that band is reserved while the branches are spaced, so a title never
+/// grows into the branch above it. Nothing is drawn around a branch — its belonging is said by the title
+/// and by the edges into its children.
 fn tree_place(
     tree: &MindNode,
     anchor: [f32; 2],
@@ -3338,7 +3298,7 @@ fn tree_place(
         .iter()
         .map(|child| title_band(child, measure))
         .collect();
-    // What each branch takes, room for its box included, so the map is centred on what it really covers.
+    // What each branch takes, room for its title's band included, so the map is centred on what it covers.
     let spacing: Vec<f32> = tree
         .children
         .iter()
@@ -3356,7 +3316,6 @@ fn tree_place(
         .collect();
     let total = spacing.iter().sum::<f32>() - TREE_ROW_GAP;
     let mut placed = Vec::new();
-    let mut groups = Vec::new();
     let mut next = 1u64;
     // The root first, level with the middle of what hangs from it.
     let root_size = node_size(&tree.text, measure, 0);
@@ -3370,8 +3329,9 @@ fn tree_place(
     });
     next += 1;
     let root_id = 1;
-    // A chain is a list, not a branch: a boundary around it would be a second thing to read.
-    let boxed = !is_chain(tree);
+    // A chain is a list, not a branch: its nodes already sit one under the next, so its titles stay in
+    // the middle of their bands instead of taking one of their own.
+    let headed = !is_chain(tree);
     let mut cursor = across_centre - total / 2.0;
     for (index, child) in tree.children.iter().enumerate() {
         let first = next;
@@ -3386,26 +3346,24 @@ fn tree_place(
             Some(root_id),
             dir,
         );
-        // A branch with nothing under it is a leaf, and a box around nothing reads as noise.
-        if boxed
+        // A branch with nothing under it is a leaf, and a title over nothing reads as noise.
+        if headed
             && !child.children.is_empty()
             && let Some(descent) = union_of(&placed, first + 1, next - 1)
-            && let Some(box_) = box_branch(&mut placed, branch_id, descent, dir)
         {
-            groups.push(box_);
+            head_branch(&mut placed, branch_id, descent, dir);
         }
         cursor += spacing[index];
     }
     Arrangement {
         nodes: placed,
-        groups,
         table: None,
         compare: None,
     }
 }
 
-/// The room a branch's title keeps above its descendants: the title itself, the gaps around it and the
-/// box's own padding. None for a leaf, which gets no box, so the branches sit as tightly as before.
+/// The room a branch's title keeps above the nodes it holds: the title itself, the gaps around it and the
+/// padding the band adds. None for a leaf, which is headed by nothing, so leaves sit as tightly as before.
 fn title_band(node: &MindNode, measure: &mut TextMeasure<'_>) -> f32 {
     if node.children.is_empty() {
         return 0.0;
@@ -3426,41 +3384,29 @@ fn union_of(nodes: &[Placed], first: u64, last: u64) -> Option<Rect> {
         .reduce(Rect::union)
 }
 
-/// Box a branch's descendants and stand the branch itself inside the box's top edge as the title.
+/// Stand a branch's title ahead of the nodes it holds: in the band above them, at the edge the parent
+/// arrives on.
 ///
-/// The title keeps its own column — the box reaches left to include it — so the connector that arrives
-/// from the parent still crosses sideways and the edge keeps its bend. Only the title's height moves: it
-/// leaves the middle of its band and takes the band above it.
-fn box_branch(nodes: &mut [Placed], branch_id: u64, descent: Rect, dir: Dir) -> Option<Rect> {
-    let branch = nodes.iter_mut().find(|node| node.id == branch_id)?;
-    let held = Rect {
-        x: descent.x - GROUP_PADDING,
-        y: descent.y - GROUP_PADDING,
-        w: descent.w + 2.0 * GROUP_PADDING,
-        h: descent.h + 2.0 * GROUP_PADDING,
+/// The title keeps its own column — the band reaches left to include it — so the connector that arrives
+/// from the parent still crosses sideways and the edge keeps its bend. Only the title's two coordinates
+/// move; the nodes it names stay where they were laid out.
+fn head_branch(nodes: &mut [Placed], branch_id: u64, descent: Rect, dir: Dir) {
+    let Some(branch) = nodes.iter_mut().find(|node| node.id == branch_id) else {
+        return;
     };
-    // The box reaches the title's own edge rather than padding past it, so the corridor the parent's
-    // edge runs down stays clear of the boundary it runs beside.
-    let left = held.x.min(branch.centre[0] - branch.size[0] / 2.0);
-    let right = held
-        .x
-        .max(branch.centre[0] + branch.size[0] / 2.0)
-        .max(held.x + held.w)
-        + GROUP_PADDING;
-    let top = held.y - (branch.size[1] + 2.0 * GROUP_TITLE_GAP);
-    let box_ = Rect {
-        x: left,
-        y: top,
-        w: right - left,
-        h: held.y + held.h - top,
-    };
-    // A column of children is headed by its title at the edge the parent arrives on; a row of children
-    // is headed by it centred over them, which is how an org chart reads.
+    let held_left = descent.x - GROUP_PADDING;
+    let held_right = held_left + descent.w + 2.0 * GROUP_PADDING;
+    // The band reaches the title's own edge rather than padding past it, so the corridor the parent's
+    // edge runs down stays clear of it.
+    let left = held_left.min(branch.centre[0] - branch.size[0] / 2.0);
+    let right = held_right.max(branch.centre[0] + branch.size[0] / 2.0) + GROUP_PADDING;
+    let top = descent.y - GROUP_PADDING - (branch.size[1] + 2.0 * GROUP_TITLE_GAP);
+    // A column of children is headed by its title at the edge the parent arrives on; a row of children is
+    // headed by one centred over them, which is how an org chart reads.
     if dir == Dir::Down {
-        branch.centre[0] = box_.x + box_.w / 2.0;
+        branch.centre[0] = (left + right) / 2.0;
     }
-    branch.centre[1] = box_.y + GROUP_TITLE_GAP + branch.size[1] / 2.0;
-    Some(box_)
+    branch.centre[1] = top + GROUP_TITLE_GAP + branch.size[1] / 2.0;
 }
 
 fn levels(node: &MindNode) -> usize {
@@ -3869,9 +3815,8 @@ fn compare_place(
     );
     Some(Arrangement {
         nodes: placed,
-        // A comparison already reads as two columns with a shared one between them: a boundary around
-        // each side would be an empty frame, so only a decomposition's branches are boxed.
-        groups: Vec::new(),
+        // A comparison already reads as two columns with a shared one between them, so its titles stay
+        // level with their own column instead of taking a band above it.
         table: None,
         compare: Some(CompareRoute {
             channel: shared_channel,
@@ -4271,18 +4216,10 @@ mod tests {
         assert!(chosen.place.is_some(), "it found no place at all");
     }
 
-    /// A zone is the map's ink at the zone's own alpha, whatever the colour was, and it carries no
-    /// outline: its stroke is fully transparent.
-    fn is_zone(shape: &Shape) -> bool {
-        shape
-            .fill
-            .as_deref()
-            .is_some_and(|fill| fill.len() == 9 && fill.ends_with(&format!("{ZONE_ALPHA:02x}")))
-            && shape.color.ends_with("00")
-    }
-
+    /// A branch is held by its title and the links into it, not by a box drawn behind it: the title
+    /// heads the nodes it names, at the edge the parent arrives on, and nothing surrounds them.
     #[test]
-    fn a_branch_is_boxed_with_its_title_inside_the_top_edge() {
+    fn a_branch_title_heads_the_nodes_it_holds() {
         let tree = parse_mindmap(
             "mindmap\n  root((Robot))\n    Sensors\n      Camera\n      Lidar\n    Actuators\n      Wheels\n",
         )
@@ -4296,53 +4233,46 @@ mod tests {
             "#e01b24",
             &mut measure,
         );
-        let boxes: Vec<Rect> = board
-            .shapes
-            .iter()
-            .filter(|shape| shape.kind == ShapeKind::Rect && is_zone(shape))
-            .map(Shape::bounds)
-            .collect();
-        // Two branches with children, two boxes; the root's own children are not boxed separately.
-        assert_eq!(boxes.len(), 2, "{boxes:?}");
-        let nodes: Vec<Rect> = board
+        let nodes: Vec<&Shape> = board
             .shapes
             .iter()
             .filter(|shape| shape.color == "#e01b24" && shape.kind == ShapeKind::Rect)
-            .map(Shape::bounds)
             .collect();
         assert_eq!(
             nodes.len(),
             6,
             "six nodes: root, two branches, three leaves"
         );
-        for box_ in &boxes {
-            // The title is a node standing in the box's top band, and its descendants are below it.
-            // Painted bounds against a painted box: the title is flush with the boundary, so its own
-            // stroke may stand a fraction outside it.
-            let titled = nodes.iter().any(|node| {
-                node.y >= box_.y
-                    && node.y + node.h / 2.0 <= box_.y + 0.4 * box_.h
-                    && node.x >= box_.x - 0.5
-                    && node.x + node.w <= box_.x + box_.w + 0.5
-            });
-            assert!(titled, "no title inside the top edge of {box_:?}");
-            let held = nodes
+        // Two branches with children. Each is a column of children headed by its title, and the title
+        // sits at the edge the parent arrives on: to the left of them, on the axis they stack on.
+        let frame_of = |text: &str| -> Rect {
+            let label = board
+                .texts
                 .iter()
-                .filter(|node| {
-                    node.x >= box_.x - 0.5
-                        && node.x + node.w <= box_.x + box_.w + 0.5
-                        && node.y >= box_.y
-                })
-                .count();
-            assert!(held >= 2, "{box_:?} holds {held} of {nodes:?}");
-            // Branches never overlap: each box keeps to its own band.
-            for other in &boxes {
-                if *other != *box_ {
-                    assert!(
-                        box_.y + box_.h <= other.y + 0.5 || other.y + other.h <= box_.y + 0.5,
-                        "{box_:?} runs into {other:?}"
-                    );
-                }
+                .find(|item| item.text == text)
+                .unwrap_or_else(|| panic!("no label {text}"));
+            let shape = board
+                .shapes
+                .iter()
+                .find(|shape| Some(shape.id) == label.container)
+                .unwrap_or_else(|| panic!("{text} has no frame"));
+            shape.bounds()
+        };
+        for (title, held) in [
+            ("Sensors", ["Camera", "Lidar"].as_slice()),
+            ("Actuators", ["Wheels"].as_slice()),
+        ] {
+            let head = frame_of(title);
+            for node in held {
+                let node = frame_of(node);
+                assert!(
+                    head.x < node.x,
+                    "{title} is not left of the nodes it names: {head:?} / {node:?}"
+                );
+                assert!(
+                    head.y + head.h <= node.y,
+                    "{title} does not head its column: {head:?} / {node:?}"
+                );
             }
         }
         // Every edge is drawn as a curve, and a decomposition's arrive and leave sideways.
@@ -4392,7 +4322,6 @@ mod tests {
                 edge.points
             );
         }
-        assert!(!board.shapes.iter().any(is_zone), "a ring has no groups");
     }
 
     #[test]

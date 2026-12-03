@@ -839,6 +839,53 @@ fn an_ai_map_draws_its_frames_as_figures() {
     }
 }
 
+/// A branch is held by its title node and the edges into it, not by a filled backdrop drawn behind it:
+/// a zone put a second rectangle face on the canvas that carried no structure the reader did not already
+/// have, and its faint fill read as a shape of its own. A map is nodes, labels and links.
+#[test]
+fn a_map_draws_no_zone_behind_its_branches() {
+    let map = tree(
+        "Root",
+        vec![
+            tree("A", vec![leaf("a1"), leaf("a2")]),
+            tree("B", vec![leaf("b1")]),
+        ],
+    );
+    for kind in [MapKind::Tree(Dir::Right), MapKind::Grid, MapKind::Compare] {
+        let board = layout_mindmap(
+            kind,
+            &map,
+            [100.0, 500.0],
+            400.0,
+            "#e01b24",
+            &mut invariant_measure_fn(),
+        );
+        let zones: Vec<&sgraffito::canvas::Shape> = board
+            .shapes
+            .iter()
+            .filter(|shape| {
+                shape.kind == ShapeKind::Rect
+                    && shape
+                        .fill
+                        .as_deref()
+                        .is_some_and(|fill| fill.len() == 9 && fill.ends_with("12"))
+            })
+            .collect();
+        assert!(zones.is_empty(), "{kind:?} draws a zone: {zones:?}");
+        // The layout still ran: every node keeps its label and every parent-child pair its link.
+        assert_eq!(board.texts.len(), 6, "{kind:?} lost a label");
+        assert_eq!(
+            board
+                .shapes
+                .iter()
+                .filter(|shape| shape.kind == ShapeKind::Line)
+                .count(),
+            5,
+            "{kind:?} lost a link"
+        );
+    }
+}
+
 // ---- what a failed request says ----------------------------------------------------------------
 
 #[test]
@@ -1063,27 +1110,20 @@ fn a_tree_reads_left_to_right_with_one_column_per_level() {
         "#e01b24",
         &mut measure_fn(),
     );
-    // A node is a box in the map's own ink; a branch is a *zone* — the same ink at a seventh of its
-    // strength, filled and with no outline — so it groups without drawing a second rectangle face.
+    // Every frame is a node in the map's own ink, and a branch is held by its title and its links: there
+    // is no second rectangle face behind the nodes.
     let boxes: Vec<&sgraffito::canvas::Shape> = board
         .shapes
         .iter()
-        .filter(|shape| shape.kind == ShapeKind::Rect && shape.color == "#e01b24")
+        .filter(|shape| shape.kind == ShapeKind::Rect)
         .collect();
-    assert_eq!(boxes.len(), 6);
-    let groups = board
-        .shapes
-        .iter()
-        .filter(|shape| {
-            shape.kind == ShapeKind::Rect
-                && shape
-                    .fill
-                    .as_deref()
-                    .is_some_and(|fill| fill.ends_with("12"))
-                && shape.color.ends_with("00")
-        })
-        .count();
-    assert_eq!(groups, 2, "one zone per branch that has children");
+    assert_eq!(boxes.len(), 6, "six nodes and no frames behind them");
+    for shape in &boxes {
+        assert_eq!(
+            shape.color, "#e01b24",
+            "a frame is drawn in something other than the map's ink: {shape:?}"
+        );
+    }
     let root = boxes.iter().find(|shape| shape.id == 1).unwrap();
     // Every link goes rightward: no arrangement in this map may point back at the root.
     for line in board
@@ -1374,25 +1414,45 @@ fn a_downward_decomposition_lays_its_levels_in_rows() {
     rows.sort_unstable();
     rows.dedup();
     assert_eq!(rows.len(), 3, "three levels, three rows: {rows:?}");
-    // The boxes hold their branches, and the title over a row is centred on it.
-    let boxes: Vec<sgraffito::canvas::Rect> = board
-        .shapes
-        .iter()
-        .filter(|shape| shape.kind == ShapeKind::Rect && shape.color.len() == 9)
-        .map(sgraffito::canvas::Shape::bounds)
-        .collect();
-    assert_eq!(boxes.len(), 2);
-    for box_ in &boxes {
-        let inside = nodes
+    // Nothing is drawn around a branch: its title heads the nodes it holds, standing over them.
+    let box_of = |text: &str| -> sgraffito::canvas::Rect {
+        let label = board
+            .texts
             .iter()
-            .filter(|node| {
-                node.x >= box_.x - 0.5
-                    && node.x + node.w <= box_.x + box_.w + 0.5
-                    && node.y >= box_.y
-                    && node.y + node.h <= box_.y + box_.h + 0.5
-            })
-            .count();
-        assert!(inside >= 2, "{box_:?} holds {inside} nodes");
+            .find(|item| item.text == text)
+            .unwrap_or_else(|| panic!("no label {text}"));
+        let shape = board
+            .shapes
+            .iter()
+            .find(|shape| Some(shape.id) == label.container)
+            .unwrap_or_else(|| panic!("{text} has no frame"));
+        assert_eq!(
+            shape.color, "#e01b24",
+            "{text} is drawn in something other than the map's ink"
+        );
+        shape.bounds()
+    };
+    for (title, children) in [
+        ("product", [box_of("design"), box_of("build")].as_slice()),
+        ("sales", [box_of("field")].as_slice()),
+    ] {
+        let head = box_of(title);
+        let left = children.iter().map(|node| node.x).fold(f32::MAX, f32::min);
+        let right = children
+            .iter()
+            .map(|node| node.x + node.w)
+            .fold(f32::MIN, f32::max);
+        // A title can be wider than the one child it heads, so it is the title's centre that has to stand
+        // over its own row rather than over a neighbour's.
+        let centre = head.x + head.w / 2.0;
+        assert!(
+            centre >= left - 1.0 && centre <= right + 1.0,
+            "{title} is not over the row it heads: {centre} over {left}..{right}"
+        );
+        assert!(
+            head.y + head.h < children[0].y,
+            "{title} is not above the nodes it names"
+        );
     }
     // Its edges leave and arrive downwards, and they curve.
     for edge in board
