@@ -98,11 +98,19 @@ The online editor is the authority for feel; the source is the authority for mec
 - Run the narrowest relevant tests, then `cargo test`.
 - For UI behavior, run the headless sway smoke or a focused `vinject` sequence and inspect the
   written annotations or screenshot; report what was observed.
-- The known baseline failure `tests/render.rs::the_preedit_renders_at_the_cursor` is unrelated
-  unless the change touches preedit placement.
+- `cargo test` is expected to be green. A test that fails is a defect to diagnose, not a baseline:
+  `the_preedit_renders_at_the_cursor` failed for a year because its detector measured the wrong row,
+  and reading it as "known, unrelated" is what kept the report around.
 
 ## Scope discipline
 
 Do not expand a feature to "full Excalidraw parity" unless the task asks for it. Implement the
 requested behavior end to end, state the remaining differences explicitly, and leave the codebase
 with one convention rather than two.
+
+## jj safety
+
+- Inspect before discarding work: `jj diff --from <old> --to <new> --summary`. An `abandon` of the revision that held the working-copy contents already deleted `src/` from the working directory once.
+- Recovery path: `jj op log`, then `jj op restore <op-id>`.
+- `target/` and `.pi/cache/` are ignored; never commit build output or caches.
+

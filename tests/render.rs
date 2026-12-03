@@ -1293,24 +1293,54 @@ fn the_caret_moves_with_the_cursor() {
 fn the_preedit_renders_at_the_cursor() {
     let (w, h) = (200u32, 100u32);
     let (y0, y1) = (10, 10 + 29);
-    // The preedit is underlined, so its row is the widest run of ink in the line box.
-    let underline_start = |buf: &[u8]| {
+    // The preedit is underlined, so it is the longest *unbroken* run of ink in the line box: the
+    // underline is one solid rule, while a row through the glyphs is a dozen short strokes.
+    //
+    // Counting the columns painted in a row is not the same measurement and does not find it: a row
+    // through the middle of `aXXb` paints more pixels (42, in eleven strokes) than the underline's row
+    // (34), so the widest *count* is a glyph row in both frames and reads the left edge of `a` either
+    // way. That is what made this test report "11 vs 11" for an underline that does move.
+    let underline = |buf: &[u8]| {
         let mut widest = (0usize, 0u32);
         for y in y0..y1 {
-            let painted: Vec<u32> = (0..w).filter(|x| alpha(buf, w, *x, y) > 0).collect();
-            if painted.len() > widest.0 {
-                widest = (painted.len(), painted[0]);
+            let (mut run, mut start) = (0usize, 0u32);
+            for x in 0..w {
+                if alpha(buf, w, x, y) > 0 {
+                    if run == 0 {
+                        start = x;
+                    }
+                    run += 1;
+                    if run > widest.0 {
+                        widest = (run, start);
+                    }
+                } else {
+                    run = 0;
+                }
             }
         }
-        widest.1
+        widest
     };
-    let middle = underline_start(&edit_frame(w, h, "ab", 1, "XX"));
-    let end = underline_start(&edit_frame(w, h, "ab", 2, "XX"));
+    let (middle_width, middle) = underline(&edit_frame(w, h, "ab", 1, "XX"));
+    let (end_width, end) = underline(&edit_frame(w, h, "ab", 2, "XX"));
     assert!(
         middle < end,
         "the preedit did not render where the caret is: {middle} vs {end}"
     );
     assert!(middle > 10, "the preedit rendered before the text");
+    // A rule and not a stroke: the preedit's two glyphs are underlined as one run, which no single
+    // glyph's ink reaches (the widest here is 12 px). One pixel more at the end of a line — the last
+    // glyph is shaped without the following `b` — is the preedit's own advance width, not a difference
+    // in what was measured.
+    for width in [middle_width, end_width] {
+        assert!(
+            width > 20,
+            "the run found is a glyph's stroke, not the preedit's underline: {width} px"
+        );
+    }
+    assert!(
+        middle_width.abs_diff(end_width) <= 2,
+        "the same preedit drew rules of different lengths: {middle_width} vs {end_width}"
+    );
 }
 
 #[test]
