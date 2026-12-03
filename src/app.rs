@@ -340,6 +340,74 @@ pub struct Rename {
     pub(crate) preedit: String,
 }
 
+/// The interface surfaces that have just been dismissed, each with the clock of its close. Every one
+/// of them is drawn folding back over one `TOOLBAR_ANIM` while the state behind it is already closed:
+/// a block the pointer left, a panel, the colour strip, a name that went back to being a row, a wash
+/// under the pointer that moved. They are a frame's copy — the layout and the hits are the live
+/// state — so a surface on its way out takes no press.
+#[derive(Default)]
+struct Folds {
+    hover: Option<(ToolbarAction, Instant)>,
+    panel: Option<(ToolbarAction, Instant)>,
+    palette: Option<(Palette, Instant)>,
+    rename: Option<(Rename, Instant)>,
+    ai_button: Option<(crate::canvas::AiButton, Instant)>,
+}
+
+impl Folds {
+    /// Whether any fold still owes frames: a surface is drawn on every frame of its close.
+    fn moving(&self, now: Instant) -> bool {
+        let moving = |since: Instant| fold_moving(since, now);
+        self.hover.is_some_and(|(_, since)| moving(since))
+            || self.panel.is_some_and(|(_, since)| moving(since))
+            || self.palette.is_some_and(|(_, since)| moving(since))
+            || self
+                .rename
+                .as_ref()
+                .is_some_and(|(_, since)| moving(*since))
+            || self.ai_button.is_some_and(|(_, since)| moving(since))
+    }
+
+    /// Forget the folds that have landed, so the next frame paints the surface gone. A fold that is
+    /// still travelling is kept: dropping it here would cut the animation short.
+    fn settle(&mut self, now: Instant) -> Option<Settled> {
+        let landed = |since: Instant| !fold_moving(since, now);
+        let mut settled = Settled::default();
+        if self.hover.is_some_and(|(_, since)| landed(since)) {
+            self.hover = None;
+            settled.rail = true;
+        }
+        if self.panel.is_some_and(|(_, since)| landed(since)) {
+            self.panel = None;
+            settled.rail = true;
+        }
+        if self.palette.is_some_and(|(_, since)| landed(since)) {
+            self.palette = None;
+            settled.rail = true;
+        }
+        if self
+            .rename
+            .as_ref()
+            .is_some_and(|(_, since)| landed(*since))
+        {
+            self.rename = None;
+            settled.rail = true;
+        }
+        if self.ai_button.is_some_and(|(_, since)| landed(since)) {
+            self.ai_button = None;
+            settled.ai = true;
+        }
+        (settled.rail || settled.ai).then_some(settled)
+    }
+}
+
+/// What a settled fold left needing a repaint: the rail, the AI card's buttons, or both.
+#[derive(Debug, Default)]
+struct Settled {
+    rail: bool,
+    ai: bool,
+}
+
 pub struct App {
     pub(crate) qh: QueueHandle<App>,
     pub(crate) connection: Connection,
@@ -405,8 +473,7 @@ pub struct App {
     /// The block of the edit-mode toolbar the pointer is on, if any: it stretches to say what it
     /// does.
     pub(crate) toolbar_hover: Option<ToolbarAction>,
-    /// When that stretch started, while it is still opening. `None` when no block is under the
-    /// pointer, which is also what makes the collapse immediate.
+    /// When that stretch started, while it is still opening.
     pub(crate) toolbar_hover_since: Option<Instant>,
 
     // selection (the selection tool)
@@ -485,9 +552,10 @@ pub struct App {
     /// The AI mind-map panel: its transcript, the request in flight and the preview. Memory only: the
     /// diagram it commits is ordinary board content, the conversation is not content at all.
     pub(crate) ai: crate::ai::Chat,
-    /// When the open panel opened, for its own transition: `None` when no panel is open. Panels close at
-    /// once, so only the opening has a clock.
+    /// When the open panel opened, for its own transition: `None` when no panel is open.
     panel_open_since: Option<Instant>,
+    /// The surfaces that were just dismissed and are still folding back into the interface.
+    folds: Folds,
     /// The pan gesture in flight: where the pointer was, so a motion event pans by its own delta. A pan
     /// is not a document change, so nothing about it is in the document, in the file, or something
     /// `Esc` has to commit or abandon.
@@ -747,6 +815,7 @@ impl App {
             delete_confirm: None,
             ai: crate::ai::Chat::new(),
             panel_open_since: None,
+            folds: Folds::default(),
             text_input_manager: None,
             text_input: None,
             text_input_enabled: false,
@@ -948,6 +1017,10 @@ impl App {
         self.toolbar_hover_since = None;
         self.sync_text_input();
         self.mode = mode;
+        // The surfaces are new, so there is nothing for a transition to play on: the rail, its
+        // panels and the AI card start settled rather than folding on surfaces nobody kept.
+        self.folds = Folds::default();
+        self.ai.finish_close();
         let keys: Vec<u32> = self.outputs.keys().copied().collect();
         for key in keys {
             let Some(old) = self.outputs.remove(&key) else {
@@ -985,31 +1058,57 @@ impl App {
 
     /// The edit-mode toolbar of the current mode, tool, colour and size, for one output: the boards
     /// panel marks the board *that* output shows, and in per-screen mode two rails show two boards.
+    ///
+    /// This is the face a frame draws: the surfaces still folding back are in it.
     fn current_toolbar(&self, key: u32) -> Option<Toolbar> {
+        self.rail_value(key, true)
+    }
+
+    /// The rail as a press reads it: the live state, with none of the surfaces that are folding back.
+    /// A fold is a frame's copy, so a capsule or a panel on its way out is not a target — the menu
+    /// the press was meant for is already closed.
+    pub(crate) fn live_toolbar(&self, key: u32) -> Option<Toolbar> {
+        self.rail_value(key, false)
+    }
+
+    fn rail_value(&self, key: u32, closing: bool) -> Option<Toolbar> {
         match self.mode {
             Mode::Locked => None,
             Mode::Edit => {
                 let board = self.outputs.get(&key).map(|out| out.board.as_str());
+                let now = Instant::now();
+                // A fold that has landed is not drawn even before it is forgotten: a frame that came
+                // in between two ticks finds the rail settled, not a surface sitting on it at zero.
+                let folding = |since: Instant| closing && fold_moving(since, now);
+                let leaving = self.folds.hover.filter(|(_, since)| folding(*since));
+                let (hover, grow) = match (self.toolbar_hover, leaving) {
+                    (Some(hover), _) => (Some(hover), hover_grow(self.toolbar_hover_since, now)),
+                    (None, Some((hover, since))) => (Some(hover), fold_grow(Some(since), now)),
+                    (None, None) => (None, 1.0),
+                };
+                let panel = self.panel_owner().or(self
+                    .folds
+                    .panel
+                    .filter(|(_, since)| folding(*since))
+                    .map(|(kind, _)| kind));
+                let strip = self.folds.palette.filter(|(_, since)| folding(*since));
+                let (open_palette, palette_grow) = match (self.open_palette, strip) {
+                    (Some(kind), _) => (Some(kind), hover_grow(self.palette_since, now)),
+                    (None, Some((kind, since))) => (Some(kind), fold_grow(Some(since), now)),
+                    (None, None) => (None, 1.0),
+                };
                 Some(Toolbar {
                     tool: self.tool,
                     color: crate::config::current().colors[self.color_idx].clone(),
                     size: self.active_size(),
-                    hover: self.toolbar_hover,
-                    grow: self.toolbar_grow(Instant::now()),
-                    panel_grow: self.panel_grow(Instant::now()),
-                    more: self.more,
-                    boards_open: self.boards_open,
-                    size_open: self.size_open,
+                    hover,
+                    grow,
+                    panel_grow: self.panel_grow(now, closing),
+                    more: self.more || panel == Some(ToolbarAction::More),
+                    boards_open: self.boards_open || panel == Some(ToolbarAction::Boards),
+                    size_open: self.size_open || panel == Some(ToolbarAction::Size),
                     target: self.target,
-                    rename: self.rename.as_ref().map(|rename| BoardEdit {
-                        index: rename.index,
-                        new: rename.new,
-                        text: rename.text.text.clone(),
-                        cursor: rename.text.cursor,
-                        preedit: rename.preedit.clone(),
-                        caret: caret_visible(rename.since.elapsed()),
-                        grow: hover_grow(Some(rename.since), Instant::now()),
-                    }),
+                    rename: self.rename_face(now, closing),
                     delete_confirm: self.delete_confirm.clone(),
                     boards: self
                         .doc
@@ -1033,8 +1132,8 @@ impl App {
                     }),
                     roundness: self.roundness,
                     fill: self.fill_idx,
-                    open: self.open_palette,
-                    palette_grow: hover_grow(self.palette_since, Instant::now()),
+                    open: open_palette,
+                    palette_grow,
                     search: self.search.clone().map(|mut search| {
                         search.caret = caret_visible(self.search_since.elapsed());
                         search
@@ -1303,7 +1402,7 @@ impl App {
         self.size_open = false;
         self.more = open;
         self.delete_confirm = None;
-        self.panel_open_since = open.then(Instant::now);
+        self.panel_open_since = self.panel_opening(ToolbarAction::More, open);
         self.toolbar_hover = None;
         self.toolbar_hover_since = None;
         self.refresh_toolbar();
@@ -1321,7 +1420,7 @@ impl App {
             self.target = None;
             self.delete_confirm = None;
         }
-        self.panel_open_since = open.then(Instant::now);
+        self.panel_open_since = self.panel_opening(ToolbarAction::Boards, open);
         self.toolbar_hover = None;
         self.toolbar_hover_since = None;
         self.refresh_toolbar();
@@ -1389,8 +1488,21 @@ impl App {
         self.more = false;
         self.size_open = open;
         self.delete_confirm = None;
-        self.panel_open_since = open.then(Instant::now);
+        self.panel_open_since = self.panel_opening(ToolbarAction::Size, open);
         self.refresh_toolbar();
+    }
+
+    /// The clock of a panel that is opening, or the fold of a panel that is closing. Only one panel
+    /// box exists, so a panel that opens takes it at once and any panel still folding back into it is
+    /// forgotten; a panel that closes keeps the box for one `TOOLBAR_ANIM` and folds back onto its
+    /// block.
+    fn panel_opening(&mut self, kind: ToolbarAction, open: bool) -> Option<Instant> {
+        self.folds.panel = if open {
+            None
+        } else {
+            Some((kind, Instant::now()))
+        };
+        open.then(Instant::now)
     }
 
     /// The block that owns the open panel, if any: its hit box is the corridor the pointer travels
@@ -1795,8 +1907,10 @@ impl App {
         }
         if !self.ai.open {
             // The card slides into place over the rail's own transition. Opening again while it is
-            // still arriving keeps the clock it has, so the slide is not restarted mid-flight.
+            // still arriving keeps the clock it has, so the slide is not restarted mid-flight; a card
+            // opened while it was folding back starts the slide over rather than from the fold.
             self.ai.open_since = Some(Instant::now());
+            self.ai.close_since = None;
         }
         self.ai.open = true;
         self.ai.output = Some(key);
@@ -1830,7 +1944,9 @@ impl App {
         self.ai.clear_preview();
         self.ai.focus = false;
         self.ai.pointer_captured = false;
-        self.ai.output = None;
+        // The output keeps the card while it folds back out, so the way out is the way in; the input
+        // line and the pointer are off it at once, and `refresh_ai` forgets it once the fold lands.
+        self.ai.close_since = Some(Instant::now());
         self.ai.open = false;
         log("AI panel closed");
         self.sync_text_input();
@@ -1841,8 +1957,7 @@ impl App {
     /// Take the keyboard out of the panel's input line and leave the panel open: a press on the canvas
     /// goes on to draw, but the conversation stays readable.
     pub(crate) fn blur_ai(&mut self) {
-        self.ai_hover = None;
-        self.ai_hover_since = None;
+        self.hover_ai(None);
         if !self.ai.focus && self.ai.session().preedit.is_empty() {
             return;
         }
@@ -1871,7 +1986,21 @@ impl App {
     /// Draw the shown conversation on the screen that owns the panel, and clear the panel everywhere
     /// else. One panel, on one output: the others must not keep a stale copy of it.
     pub(crate) fn refresh_ai(&mut self) {
-        let Some(key) = self.ai.output else {
+        let now = Instant::now();
+        // A close whose fold has landed is forgotten here, where the frame that folds the card out is
+        // drawn: nothing is left on screen, and the next `refresh_ai` has no output to paint.
+        if !self.ai.open
+            && self
+                .ai
+                .close_since
+                .is_some_and(|since| !fold_moving(since, now))
+        {
+            self.ai.finish_close();
+        }
+        // A card whose screen has gone has nowhere to fold: there is no surface left to paint, so the
+        // close is over the moment the output is.
+        let Some(key) = self.ai.output.filter(|key| self.outputs.contains_key(key)) else {
+            self.ai.finish_close();
             for out in self.outputs.values_mut() {
                 if out.overlay.ai.take().is_some() {
                     // The card is gone from the overlay, so its pixels have to be painted over: the last
@@ -1912,10 +2041,23 @@ impl App {
             view.scroll = session.scroll;
             view.burst = burst;
         }
-        view.grow = hover_grow(self.ai.open_since, Instant::now());
+        // Arriving is the spring; leaving is the fold's eased way back out, over the same 140 ms.
+        view.grow = if self.ai.open {
+            hover_grow(self.ai.open_since, now)
+        } else {
+            fold_grow(self.ai.close_since, now)
+        };
         view.focus = self.ai.focus;
-        view.hover = self.ai_hover;
-        view.hover_grow = hover_grow(self.ai_hover_since, Instant::now());
+        let leaving = self
+            .folds
+            .ai_button
+            .filter(|(_, since)| fold_moving(*since, now));
+        view.hover = self.ai_hover.or(leaving.map(|(button, _)| button));
+        view.hover_grow = match (self.ai_hover, leaving) {
+            (Some(_), _) => hover_grow(self.ai_hover_since, now),
+            (None, Some((_, since))) => fold_grow(Some(since), now),
+            _ => 1.0,
+        };
         let preview = self.ai.session().preview.clone();
         for (output_key, out) in self.outputs.iter_mut() {
             let had_panel = out.overlay.ai.is_some();
@@ -2119,17 +2261,25 @@ impl App {
     /// its place forever, so a card that is not at its settled position keeps the loop running too.
     fn ai_arriving(&self) -> bool {
         let now = Instant::now();
-        (self.ai.open
-            && self
-                .ai
-                .open_since
-                .is_some_and(|started| now.saturating_duration_since(started) < TOOLBAR_ANIM))
+        // A close still owed frames is a transition like any other: the card is forgotten on the tick
+        // that sees its fold land, so the loop has to come back for it even when no frame has drawn
+        // the fold yet (an immediate close is at full size on its first frame).
+        self.ai.close_since.is_some()
+            || (self.ai.open
+                && self
+                    .ai
+                    .open_since
+                    .is_some_and(|started| now.saturating_duration_since(started) < TOOLBAR_ANIM))
             || self.outputs.values().any(|out| {
                 out.overlay
                     .ai
                     .as_ref()
                     .is_some_and(|view| (view.grow - 1.0).abs() > 0.001)
             })
+            || self
+                .folds
+                .ai_button
+                .is_some_and(|(_, since)| fold_moving(since, now))
     }
 
     /// The panel's own motion: the transcript easing toward the wheel's offset, the card sliding into
@@ -2803,6 +2953,7 @@ impl App {
         } else if name != rename.board {
             self.rename_board(&rename.board, &name);
         }
+        self.folds.rename = Some((rename, Instant::now()));
         self.dirty = true;
         self.sync_text_input();
         self.refresh_toolbar();
@@ -2810,9 +2961,11 @@ impl App {
 
     /// Leave the name as it was.
     pub(crate) fn cancel_rename(&mut self) {
-        if self.rename.take().is_none() {
+        let Some(rename) = self.rename.take() else {
             return;
-        }
+        };
+        // The field folds back into the name it was, over the same 140 ms it opened on.
+        self.folds.rename = Some((rename, Instant::now()));
         self.dirty = true;
         self.sync_text_input();
         self.refresh_toolbar();
@@ -2878,6 +3031,23 @@ impl App {
         self.dirty = true;
     }
 
+    /// Move the rail's stretch to another block, or off the rail. The block the pointer has just
+    /// left keeps its capsule for one `TOOLBAR_ANIM` while it folds back into its square, so leaving
+    /// the rail settles instead of snapping. Moving straight onto another block starts it from
+    /// nothing: one capsule is drawn at a time, and the new one is the one being read.
+    pub(crate) fn set_toolbar_hover(&mut self, hover: Option<ToolbarAction>) {
+        if self.toolbar_hover == hover {
+            return;
+        }
+        self.folds.hover = match (self.toolbar_hover, hover) {
+            (Some(left), None) => Some((left, Instant::now())),
+            _ => None,
+        };
+        self.toolbar_hover = hover;
+        self.toolbar_hover_since = hover.map(|_| Instant::now());
+        self.refresh_toolbar_hover();
+    }
+
     /// The pointer crossed onto another block, or the pop-out moved on: the rail stretches a
     /// different block, or the same one a little further. Only the rail's own box changed, and it
     /// is fixed while editing, so the frame can damage just that box instead of the whole
@@ -2894,18 +3064,69 @@ impl App {
         self.dirty = true;
     }
 
-    /// How far the pop-out of the block under the pointer has opened, 0 to 1.
-    fn toolbar_grow(&self, now: Instant) -> f32 {
-        hover_grow(self.toolbar_hover_since, now)
-    }
-
-    /// How far the open panel has opened, 0 to 1.
-    fn panel_grow(&self, now: Instant) -> f32 {
+    /// How far the open panel has opened, 0 to 1, and — while one is folding back — how far the one
+    /// just dismissed has got.
+    fn panel_grow(&self, now: Instant, closing: bool) -> f32 {
+        let folding = |since: Instant| closing && fold_moving(since, now);
+        if let Some((_, since)) = self.folds.panel.filter(|(_, since)| folding(*since)) {
+            return fold_grow(Some(since), now);
+        }
+        // The search card is the rail's panel while it is open, anchored to the drawer's row, but its
+        // plate is the rail's own width: there is no card to unfurl, so it has no fold of its own.
         hover_grow(self.panel_open_since, now)
     }
 
-    /// Whether a pop-out is still opening, and so whether the loop has to come back for the next
-    /// frame of it.
+    /// The name being edited, as a frame draws it: the live edit, or the row it has just gone back
+    /// to while its card folds back into a name.
+    fn rename_face(&self, now: Instant, closing: bool) -> Option<BoardEdit> {
+        let field = |rename: &Rename, grow: f32, caret: bool, preedit: String| BoardEdit {
+            index: rename.index,
+            new: rename.new,
+            text: rename.text.text.clone(),
+            cursor: rename.text.cursor,
+            preedit,
+            caret,
+            grow,
+        };
+        if let Some(rename) = &self.rename {
+            return Some(field(
+                rename,
+                hover_grow(Some(rename.since), now),
+                caret_visible(rename.since.elapsed()),
+                rename.preedit.clone(),
+            ));
+        }
+        let (rename, since) = self
+            .folds
+            .rename
+            .as_ref()
+            .filter(|(_, since)| closing && fold_moving(*since, now))?;
+        // Nobody is typing in it any more: the caret is off and the preedit went with the focus.
+        Some(field(
+            rename,
+            fold_grow(Some(*since), now),
+            false,
+            String::new(),
+        ))
+    }
+
+    /// Forget the surfaces whose fold has landed. They are not dropped on the tick the close was
+    /// asked for — that would skip the frames that fold them — and not left in the overlay either:
+    /// a surface drawn at nought would sit on the screen for good. The next frame paints the rail
+    /// without them.
+    fn settle_folds(&mut self, now: Instant) {
+        if let Some(settled) = self.folds.settle(now) {
+            if settled.rail {
+                self.refresh_toolbar();
+            }
+            if settled.ai {
+                self.refresh_ai();
+            }
+        }
+    }
+
+    /// Whether a pop-out is still opening — or still folding back — and so whether the loop has to
+    /// come back for the next frame of it.
     fn animating(&self) -> bool {
         let now = Instant::now();
         self.toolbar_hover_since
@@ -2925,6 +3146,9 @@ impl App {
                 .is_some_and(|started| now.saturating_duration_since(started) < TOOLBAR_ANIM)
             || zoom_in_flight(self.outputs.values().map(|out| out.zoom))
             || self.outputs.values().any(|out| out.motion.quality() < 1.0)
+            // A surface folding back is still owed its frames; the AI card's own fold is a clock of
+            // the card and is counted in `ai_arriving`.
+            || self.folds.moving(now)
             || self.ai_arriving()
             || self.ai.scrolling()
     }
@@ -2932,8 +3156,10 @@ impl App {
     /// The toolbar control under a pointer position on an output, if any.
     pub(crate) fn toolbar_hit(&mut self, key: &u32, x: f32, y: f32) -> Option<ToolbarAction> {
         let out = self.outputs.get(key)?;
-        let toolbar = out.overlay.toolbar.clone()?;
         let (width, height) = (out.width as f32, out.height as f32);
+        // The live rail, not the frame's copy: a capsule or a panel that is folding back is on its
+        // way out of the interface and is not a target.
+        let toolbar = self.live_toolbar(*key)?;
         self.renderer.toolbar_hit(&toolbar, width, height, x, y)
     }
 
@@ -2959,8 +3185,9 @@ impl App {
     /// Which swatch's open card a pointer position sits on, gaps included.
     pub(crate) fn toolbar_over_palette(&mut self, key: &u32, x: f32, y: f32) -> Option<Palette> {
         let out = self.outputs.get(key)?;
-        let toolbar = out.overlay.toolbar.clone()?;
         let (width, height) = (out.width as f32, out.height as f32);
+        // The live strip, like every other target: a strip folding back into its swatch is not one.
+        let toolbar = self.live_toolbar(*key)?;
         self.renderer
             .toolbar_over_palette(&toolbar, width, height, x, y)
     }
@@ -4118,6 +4345,15 @@ impl App {
         self.refresh_toolbar();
     }
 
+    /// Put the colour strip away by folding it back into its swatch: the plate and its chips stay
+    /// drawn for one `TOOLBAR_ANIM`, the same fold a block's capsule makes when the pointer leaves it.
+    fn fold_palette(&mut self, now: Instant) {
+        if let Some(kind) = self.open_palette.take() {
+            self.folds.palette = Some((kind, now));
+            self.palette_since = None;
+        }
+    }
+
     /// Hold the strip while the pointer is on the swatch that opened it or any of its colours; once the
     /// pointer leaves a strip with no shortcut deadline, it collapses. Moving from one swatch to the
     /// other switches the strip rather than closing it, so the two are one control with two faces.
@@ -4135,7 +4371,7 @@ impl App {
             }
             Some(_) => {}
             None if self.palette_until.is_none() && self.open_palette.is_some() => {
-                self.open_palette = None;
+                self.fold_palette(Instant::now());
                 self.refresh_toolbar();
             }
             None => {}
@@ -4144,9 +4380,8 @@ impl App {
 
     pub(crate) fn close_palette(&mut self) {
         if self.open_palette.is_some() || self.palette_until.is_some() {
-            self.open_palette = None;
+            self.fold_palette(Instant::now());
             self.palette_until = None;
-            self.palette_since = None;
             self.refresh_toolbar();
         }
     }
@@ -4178,6 +4413,11 @@ impl App {
             return;
         }
         self.close_panels();
+        // The drawer was dismissed to make room for this card, and the card is the rail's panel while
+        // it is open: it takes the panel's clock at once rather than the drawer's fold, which is over
+        // as far as this card is concerned.
+        self.folds.panel = None;
+        self.panel_open_since = Some(Instant::now());
         self.search = Some(Search::default());
         self.search_since = Instant::now();
         self.refresh_search();
@@ -4218,6 +4458,10 @@ impl App {
         if over == self.ai_hover {
             return;
         }
+        self.folds.ai_button = match (self.ai_hover, over) {
+            (Some(left), None) => Some((left, Instant::now())),
+            _ => None,
+        };
         self.ai_hover = over;
         self.ai_hover_since = over.map(|_| Instant::now());
         self.sync_cursor();
@@ -5469,8 +5713,7 @@ impl App {
             if !matches!(self.toolbar_hover, Some(ToolbarAction::Color(_)))
                 && self.open_palette.is_some()
             {
-                self.open_palette = None;
-                self.palette_since = None;
+                self.fold_palette(now);
                 self.refresh_toolbar();
             }
         }
@@ -5497,6 +5740,9 @@ impl App {
         }
         // A paste arrives on a thread; the ping that woke this iteration put it here.
         self.take_pasted();
+        // A fold whose spring has come home is forgotten before the loop decides whether it owes
+        // another frame: the frame that paints the surface gone is this one.
+        self.settle_folds(now);
         // The rail is the only thing that animates, and a frame of it is a localized repaint.
         if self.animating() {
             self.refresh_toolbar_hover();
@@ -6000,14 +6246,35 @@ fn zoom_in_flight(zooms: impl Iterator<Item = Option<Zoom>>) -> bool {
 }
 
 /// How far the pop-out of the block under the pointer has opened, 0 to 1. A block with no
-/// pointer on it is never drawn stretched, so its progress is simply complete: the collapse is
-/// immediate on purpose, and the pop-out is the one direction this transition animates.
+/// pointer on it is never drawn stretched, so its progress is simply complete.
 pub fn hover_grow(started: Option<Instant>, now: Instant) -> f32 {
     let Some(started) = started else {
         return 1.0;
     };
     let elapsed = now.saturating_duration_since(started);
     spring_out((elapsed.as_secs_f32() / TOOLBAR_ANIM.as_secs_f32()).clamp(0.0, 1.0))
+}
+
+/// How far a surface dismissed at `since` has folded back, 0 to 1, over the same `TOOLBAR_ANIM` as
+/// the opening. `None` — nothing was dismissed — is already folded.
+///
+/// The arrival's spring is not played backwards here. A spring overshoots *past* its target, and a
+/// fold's target is the rail itself: there is nothing under it to overshoot onto, and a curve that
+/// ran through zero would leave the surface gone with a third of the transition still to run. What a
+/// close keeps from the vocabulary is the length and the decelerating landing — the release the zoom
+/// settles on — so the way out is quick off the mark and sets itself down rather than being cut.
+pub fn fold_grow(since: Option<Instant>, now: Instant) -> f32 {
+    let Some(since) = since else {
+        return 0.0;
+    };
+    let t = (now.saturating_duration_since(since).as_secs_f32() / TOOLBAR_ANIM.as_secs_f32())
+        .clamp(0.0, 1.0);
+    1.0 - ease_out(t)
+}
+
+/// Whether a fold asked for at `since` still owes frames: it is moving until it has reached the rail.
+pub fn fold_moving(since: Instant, now: Instant) -> bool {
+    fold_grow(Some(since), now) > 0.0
 }
 
 /// A lightly damped spring: it arrives fast, overshoots a little and settles. Used for every
@@ -6433,6 +6700,88 @@ mod tests {
             now + Duration::from_millis(100)
         ));
         assert!(!is_text_double_click(None, 2, [103.0, 123.0], now));
+    }
+
+    /// The surfaces folding back are dropped one by one, each on its own clock, and only a fold that
+    /// has landed is dropped: settling early would cut an animation short, settling late would leave a
+    /// surface drawn at nothing on the screen.
+    #[test]
+    fn a_fold_group_lands_its_surfaces_one_at_a_time() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let length = TOOLBAR_ANIM.as_millis() as u64;
+        let rename = Rename {
+            index: 0,
+            new: false,
+            since: start,
+            board: "office".into(),
+            text: TextBuffer::default(),
+            preedit: String::new(),
+        };
+        let mut folds = Folds {
+            hover: Some((ToolbarAction::Boards, at(0))),
+            panel: Some((ToolbarAction::Boards, at(0))),
+            palette: Some((Palette::Stroke, at(0))),
+            rename: Some((rename, at(0))),
+            ai_button: Some((crate::canvas::AiButton::Send, at(0))),
+        };
+        assert!(folds.moving(at(length - 1)), "a fold does not owe frames");
+        assert!(
+            folds.settle(at(length / 2)).is_none(),
+            "a fold was dropped while it was still travelling"
+        );
+        assert!(folds.moving(at(length / 2)));
+        let settled = folds
+            .settle(at(length))
+            .expect("the landed folds were kept");
+        assert!(settled.rail && settled.ai, "{settled:?}");
+        assert!(!folds.moving(at(length)));
+        assert!(folds.hover.is_none() && folds.panel.is_none());
+        assert!(folds.palette.is_none() && folds.rename.is_none());
+        assert!(folds.ai_button.is_none());
+        // Nothing left to drop: a second tick owes no repaint for surfaces that are already gone.
+        assert!(folds.settle(at(length)).is_none());
+    }
+
+    /// A fold runs the whole `TOOLBAR_ANIM` and lands exactly on the rail, and it is over only then:
+    /// the surface is drawn on every frame of it, so `moving` is what the loop asks before it waits.
+    #[test]
+    fn a_fold_runs_the_whole_transition_and_lands_on_the_rail() {
+        let since = Instant::now();
+        let at = |ms: u64| since + Duration::from_millis(ms);
+        let length = TOOLBAR_ANIM.as_millis() as u64;
+        assert_eq!(
+            fold_grow(Some(since), since),
+            1.0,
+            "a fold does not start peeled back"
+        );
+        assert_eq!(
+            fold_grow(Some(since), at(length)),
+            0.0,
+            "the fold did not come home"
+        );
+        // Every frame of it moves the surface the same way, and none of them leaves it gone early.
+        let mut previous = f32::INFINITY;
+        for step in 0..=length {
+            let grow = fold_grow(Some(since), at(step));
+            assert!(
+                (0.0..=1.0).contains(&grow),
+                "a fold left its range at {step} ms"
+            );
+            assert!(grow <= previous, "a fold went back on itself at {step} ms");
+            assert!(
+                fold_moving(since, at(step)) || step == length,
+                "the fold stopped moving at {step} ms of {length}"
+            );
+            previous = grow;
+        }
+        // Quick off the mark and slow onto the rail: more than half of it is behind the first half.
+        assert!(fold_grow(Some(since), at(length / 2)) < 0.5);
+        assert_eq!(
+            fold_grow(None, since),
+            0.0,
+            "nothing closing is not peeled back"
+        );
     }
 
     /// The loop comes back for a zoom's next frame only while one is in flight: this predicate is

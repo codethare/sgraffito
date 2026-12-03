@@ -767,9 +767,7 @@ impl PointerHandler for App {
                     // than leave it holding the pointer with nothing under it.
                     self.end_pan();
                     self.pinch_end();
-                    if self.toolbar_hover.take().is_some() {
-                        self.refresh_toolbar_hover();
-                    }
+                    self.set_toolbar_hover(None);
                     self.hover_palette(None);
                     self.pointer_over_toolbar = false;
                     // The tool shape must not follow the pointer onto another client's surface,
@@ -1529,8 +1527,9 @@ impl App {
     /// does, so the rail is repainted while the pointer crosses from one block to another, and
     /// the pointer takes the toolbar's own shape while it is on one.
     fn update_toolbar_hover(&mut self, key: &u32, x: f32, y: f32) -> bool {
-        // The hit test uses the layout the frame drew, so a block that has already stretched
-        // keeps the pointer on itself out to the end of its capsule.
+        // The hit test uses the rail the frame drew, so a block that has already stretched keeps the
+        // pointer on itself out to the end of its capsule — but a surface folding back out is not in
+        // that rail: the live one is what a press reads.
         let hover = self.toolbar_hit(key, x, y);
         // The open colour card is one hover target: its plate, not just the chips, holds it open,
         // so sweeping across a gap does not fold the row before the next colour is reached. A chip is
@@ -1550,12 +1549,8 @@ impl App {
             self.close_panels();
         }
         self.hover_palette(over_palette);
-        if hover != self.toolbar_hover {
-            self.toolbar_hover = hover;
-            // A fresh block opens from nothing; leaving the rail closes immediately.
-            self.toolbar_hover_since = hover.map(|_| Instant::now());
-            self.refresh_toolbar_hover();
-        }
+        // A fresh block opens from nothing, and the block the pointer has left folds back.
+        self.set_toolbar_hover(hover);
         let over = hover.is_some() || over_palette.is_some();
         if over != self.pointer_over_toolbar {
             self.pointer_over_toolbar = over;

@@ -5124,6 +5124,126 @@ fn an_open_panel_damages_its_box_and_a_closed_one_is_painted_over() {
     );
 }
 
+/// The pixels two frames disagree on, and the box they occupy in device pixels.
+fn disagreement(a: &[u8], b: &[u8], w: u32, h: u32) -> (usize, Option<(u32, u32, u32, u32)>) {
+    let mut count = 0;
+    let mut box_: Option<(u32, u32, u32, u32)> = None;
+    for y in 0..h {
+        for x in 0..w {
+            if alpha(a, w, x, y) == alpha(b, w, x, y) {
+                continue;
+            }
+            count += 1;
+            box_ = Some(match box_ {
+                None => (x, y, x, y),
+                Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+            });
+        }
+    }
+    (count, box_)
+}
+
+/// A card on its way out is the opening played backwards: it keeps its pixels — a frame of the fold
+/// is the card a little further out — and only the frame after the fold has landed is empty.
+#[test]
+fn a_card_folding_back_is_still_drawn_and_still_slides_out() {
+    let (w, h) = (900u32, 600u32);
+    let toolbar = ai_toolbar();
+    let render = |grow: Option<f32>| {
+        let overlay = Overlay {
+            toolbar: Some(toolbar.clone()),
+            ai: grow.map(|grow| AiView { grow, ..ai_view() }),
+            ..Default::default()
+        };
+        let mut buf = buffer(w, h);
+        Renderer::new().render(
+            &mut buf,
+            w,
+            h,
+            1.0,
+            View::default(),
+            &Board::default(),
+            &overlay,
+            None,
+        );
+        buf
+    };
+    let (settled, half, gone, closed) = (
+        render(Some(1.0)),
+        render(Some(0.5)),
+        render(Some(0.0)),
+        render(None),
+    );
+    let (moved, box_) = disagreement(&half, &closed, w, h);
+    assert!(moved > 500, "the folding card painted nothing: {moved}");
+    // It is the same slide, the other way: the card stands where the opening started, off its home
+    // by a share of the same `AI_PANEL_SLIDE`, so the two ends of the transition are one motion.
+    let (_, settled_box) = disagreement(&settled, &closed, w, h);
+    let slide = sgraffito::render::AI_PANEL_SLIDE;
+    let (half_box, settled_box) = (box_.unwrap(), settled_box.unwrap());
+    let off = settled_box.0 as f32 - half_box.0 as f32;
+    assert!(
+        (1.0..=slide).contains(&off),
+        "the fold did not slide off its home: {off} of {slide}"
+    );
+    assert_eq!(
+        settled_box.2 as f32 - half_box.2 as f32,
+        off,
+        "the fold moved more than one edge: {half_box:?} against {settled_box:?}"
+    );
+    assert_eq!(
+        disagreement(&gone, &closed, w, h).0,
+        0,
+        "a card folded to nothing was still painted"
+    );
+}
+
+#[test]
+fn a_rail_panel_folding_back_still_draws_its_rows() {
+    let (w, h) = (900u32, 1000u32);
+    let render = |grow: Option<f32>| {
+        let toolbar = Toolbar {
+            boards_open: grow.is_some(),
+            panel_grow: grow.unwrap_or(1.0),
+            boards: vec![BoardRow {
+                name: "office".into(),
+                current: true,
+            }],
+            ..ai_toolbar()
+        };
+        let overlay = Overlay {
+            toolbar: Some(toolbar),
+            ..Default::default()
+        };
+        let mut buf = buffer(w, h);
+        Renderer::new().render(
+            &mut buf,
+            w,
+            h,
+            1.0,
+            View::default(),
+            &Board::default(),
+            &overlay,
+            None,
+        );
+        buf
+    };
+    let (settled, half, closed) = (render(Some(1.0)), render(Some(0.5)), render(None));
+    let (folded, half_box) = disagreement(&half, &closed, w, h);
+    assert!(folded > 200, "the folding panel painted nothing: {folded}");
+    // The plate is the settling rows' own box, so a fold halfway is a card halfway across: it reaches
+    // the rail's edge without having vanished, which is what makes the close read as the open's mirror.
+    let (_, settled_box) = disagreement(&settled, &closed, w, h);
+    assert!(
+        half_box.unwrap().2 < settled_box.unwrap().2,
+        "the fold did not narrow the panel: {half_box:?} against {settled_box:?}"
+    );
+    assert!(
+        half_box.unwrap().2 > settled_box.unwrap().0,
+        "the fold vanished instead of narrowing"
+    );
+}
+
 #[test]
 fn the_header_carries_the_view_control_and_the_view_s_name() {
     let (w, h) = (900u32, 600u32);

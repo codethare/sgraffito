@@ -532,6 +532,9 @@ pub struct Chat {
     /// When the panel last opened: its card slides into place over the rail's own transition, and this
     /// is the clock that drives it. `None` until it has opened once.
     pub open_since: Option<Instant>,
+    /// When the panel was last dismissed. The card stays in the overlay until its fold has landed, so
+    /// a close is the opening played backwards; `None` when nothing is leaving.
+    pub close_since: Option<Instant>,
     /// The conversation an answer is still arriving for. A delta lands there, never in whichever
     /// conversation happens to be on screen when it arrives.
     streaming: Option<(String, Scope)>,
@@ -560,10 +563,18 @@ impl Chat {
             api_session: session_id(),
             pointer_captured: false,
             open_since: None,
+            close_since: None,
             streaming: None,
             generation: None,
             rx: None,
         }
+    }
+
+    /// Forget a card whose fold has landed: nothing is drawn on any output until it opens again, and
+    /// the output it was drawn on goes back to having no panel at all. The conversation stays.
+    pub fn finish_close(&mut self) {
+        self.close_since = None;
+        self.output = None;
     }
 
     /// The board the shown conversation belongs to, which is where its answer is placed.
