@@ -1,0 +1,13 @@
+# The channel this tree is verified on. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
+# and `cargo test` are clean on it, and it is the oldest stable that has been checked to be: 1.85 is the
+# floor for edition 2024, but its toolchain could not be downloaded here, so 1.98.1 is a verified ceiling
+# on the minimum rather than the proven floor.
+#
+# Pinning it keeps the three checks identical on a contributor's machine, in CI and in the release
+# build, and stops a lint a newer compiler adds from turning the tree red without a commit that dealt
+# with it. Moving the pin is a normal change: bump the channel, run the three checks, and record what
+# the new compiler asked for.
+[toolchain]
+channel = "1.98.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

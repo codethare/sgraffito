@@ -25,7 +25,9 @@ jobs:
       # needs the unversioned `libxkbcommon.so` and its `.pc` file, which only the `-dev` package ships.
       # The runtime half comes with the image. `wayland-client` needs nothing: it dlopens libwayland.
       - run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libxkbcommon-dev
-      - uses: dtolnay/rust-toolchain@stable
+      # The same channel `rust-toolchain.toml` pins, repeated because the action needs it as a ref;
+      # the two move together. The cache below keys on the toolchain, so a bump starts a cold build.
+      - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: rustfmt, clippy
       # Caches `~/.cargo` and `target/`, keyed on the toolchain and `Cargo.lock`, so a dependency bump
