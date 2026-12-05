@@ -1,0 +1,39 @@
+name: CI
+
+# The three checks the working agreement names, on every push to the trunk and every pull request.
+# One job, so the format check fails in seconds before anything is compiled and the lint and the tests
+# share one `target/`: clippy's metadata is what the test build then reuses.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # `xkbcommon` declares `#[link(name = "xkbcommon")]` against the system library, so the link step
+      # needs the unversioned `libxkbcommon.so` and its `.pc` file, which only the `-dev` package ships.
+      # The runtime half comes with the image. `wayland-client` needs nothing: it dlopens libwayland.
+      - run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # Caches `~/.cargo` and `target/`, keyed on the toolchain and `Cargo.lock`, so a dependency bump
+      # costs one cold build rather than every build. Nothing else is configured: GitHub scopes a run's
+      # saves to its own branch, so a pull request cannot overwrite the trunk's cache.
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      # The tests render real glyphs through the system font stack: the runner image resolves
+      # `sans-serif` to DejaVu Sans, which is what the pixel expectations were measured against.
+      - run: cargo test
