@@ -22,8 +22,9 @@ one codegen unit), which is what keeps a pan or a zoom of a dense drawing intera
 not `target/debug`: an unoptimised frame of the AI panel with a transcript was measured at 126 ms against
 5 ms in release, which reads as a stutter and a busy core rather than as a slow build. The daemon says
 which one it is on its first line. The stripped
-binary is about 3.8 MB; the size-optimised profile that preceded it produced 3.0 MB and cost 2.8x on
-every whole-surface frame.
+binary is 4.5 MiB — 4 766 320 bytes, measured on this machine on 2026-12-05 with `cargo build
+--release` followed by `ls -l target/release/sgraffito`; the size-optimised profile that preceded it
+produced 3.0 MB and cost 2.8x on every whole-surface frame.
 
 Control commands (they talk to `$XDG_RUNTIME_DIR/sgraffito.sock` and fail if the daemon is not running). The daemon reads control clients outside the Wayland event loop, so an incomplete client cannot delay drawing or keyboard input:
 
@@ -163,7 +164,7 @@ Each block is clickable, and a click does what the block's key does where it has
 
 While the pointer is on a block, that block opens away from the edge into a capsule that states what it does and ends with the key that does the same thing: `pen (P)`, `text: click to place (T)`, `select: drag to move (V)`, `smaller width ([)`, `cancel, then lock (Esc)`, `colour 3 (3)`. That is where the full shortcuts are taught — an alternate binding and a chord such as `Ctrl+Shift+Z` are named here rather than squeezed into the square. 140 ms, brief: it arrives on the rail's spring and folds back on the ease-out the zoom lands on. The label is uncovered by the edge as it moves, so the text is never drawn outside the shape that carries it; the other blocks stay squares and nothing moves under the pointer, which keeps the block it is on for as long as it stays on the capsule. Leaving a block folds the capsule back into its square over the same 140 ms, and only the *drawing* lingers: the pointer that has left is no longer on the block, so nothing under it is pressed by a shape that is on its way out. Moving straight onto another block starts that one from nothing, because one capsule is drawn at a time. Hovering is the only thing that repaints: it damages the rail's own box, not the whole output, at frame cadence.
 
-Controls are laid out at the macOS metrics recorded in `CLAUDE.md`: 13 pt control text for both a glyph and its label, a 30 pt square block, 6 pt between a block and its label, and 12 pt of padding after a label, so text never touches the capsule's edge.
+Controls are laid out at fixed metrics borrowed from the macOS control set: 13 pt control text for both a glyph and its label, a 30 pt square block, 6 pt between a block and its label, and 12 pt of padding after a label, so text never touches the capsule's edge. The numbers live here and in `src/render.rs`; the earlier reference to a `CLAUDE.md` that recorded them pointed at a file the repository does not have.
 
 A press anywhere on the rail, or on the capsule a block has stretched into, belongs to it: it never starts a stroke, never erases and never places a text box, and the eraser marker is not drawn over it. The rail is transient: it is not part of the annotations, it cannot be erased, it does not widen the region a drag damages unless the drag reaches it, and it is not rendered while locked.
 

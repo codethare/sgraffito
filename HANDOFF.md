@@ -1,9 +1,14 @@
 # sgraffito — session handoff
 
+> A historical snapshot, frozen at the end of the sessions that built what it describes. The behaviour
+> contract is `AGENTS.md`; the `CLAUDE.md` this file keeps naming is not in the repository any more, so
+> where the two disagree, `AGENTS.md` and the code are right and this file is the record of how they got
+> there. Nothing below has been rewritten.
+
 Working notes from the sessions that built the selection tool, the shape tools and the rail's icons
-and plate. `CLAUDE.md` is the behaviour contract and the source of truth; this file is the state left
-behind, so a new session can start without re-deriving it. English, like the rest of the repository;
-the user writes in Chinese and expects Chinese in chat, English in the artifacts.
+and plate. This file is the state left behind, so a new session can start without re-deriving it.
+English, like the rest of the repository; the user writes in Chinese and expects Chinese in chat,
+English in the artifacts.
 
 ## State right now (2026-11-10)
 
