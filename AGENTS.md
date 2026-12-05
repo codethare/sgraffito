@@ -102,6 +102,12 @@ The online editor is the authority for feel; the source is the authority for mec
   `the_preedit_renders_at_the_cursor` failed for a year because its detector measured the wrong row,
   and reading it as "known, unrelated" is what kept the report around.
 
+## Tools not used
+
+`openspec` is not used, and there is no spec directory beside this file. The behaviour contract is this
+file and the README, and a spec tree that no test, script or workflow reads is a second source of truth
+that drifts. A session that wants structured specs proposes them as a change to this file.
+
 ## Scope discipline
 
 Do not expand a feature to "full Excalidraw parity" unless the task asks for it. Implement the
