@@ -6,12 +6,13 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 
 use cosmic_text::{
     Attrs, Buffer, Color, Cursor, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
 };
 use tiny_skia::{
-    Color as SkColor, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapMut,
+    Color as SkColor, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint,
     PremultipliedColorU8, Stroke as SkStroke, Transform,
 };
 use wayland_client::protocol::wl_shm::Format;
@@ -1294,6 +1295,155 @@ pub struct Renderer {
     cache: SwashCache,
     toolbar_cache: Vec<CachedToolbar>,
     ai_measure: AiMeasureCache,
+    images: ImageCache,
+}
+
+/// How many bytes of decoded and scaled pictures one renderer holds. A 4096x4096 original alone is
+/// 64 MB, so this covers a screenful of ordinary pictures and re-decodes the rest.
+pub(crate) const IMAGE_CACHE_BYTES: usize = 64 << 20;
+
+/// The placeholder an image with no asset is drawn as: a dashed box in the muted ink the interface
+/// uses for what is not there, with its words centred inside.
+const MISSING_IMAGE_INK: &str = "#8a8a8a";
+const MISSING_IMAGE_LABEL: &str = "missing image";
+const MISSING_IMAGE_TEXT: f32 = 13.0;
+
+/// The pictures the document shows, decoded once and then scaled to the size they are painted at.
+///
+/// A frame that rebuilds the document raster asks for one pixmap per image shape, exactly the size
+/// of its box in device pixels, so the base layer is one `draw_pixmap_rect` per picture rather than a
+/// resample on every draw. The originals are kept beside the scaled copies: the same picture drawn at
+/// two zoom levels is one file, two pixmaps.
+#[derive(Default)]
+pub(crate) struct ImageCache {
+    /// Where the assets live. `None` before the app has said, which makes every image missing.
+    dir: Option<PathBuf>,
+    originals: HashMap<String, Original>,
+    scaled: HashMap<(String, u32, u32), CachedPixmap>,
+    bytes: usize,
+    tick: u64,
+}
+
+struct Original {
+    /// `None` when the asset is not on disk: the frame draws the placeholder instead, and a sweep or
+    /// a reload is what puts it back.
+    pixmap: Option<Pixmap>,
+    used: u64,
+}
+
+struct CachedPixmap {
+    pixmap: Pixmap,
+    used: u64,
+}
+
+impl ImageCache {
+    fn set_dir(&mut self, dir: PathBuf) {
+        if self.dir.as_ref() != Some(&dir) {
+            self.dir = Some(dir);
+            self.originals.clear();
+            self.scaled.clear();
+            self.bytes = 0;
+        }
+    }
+
+    /// The picture at `size` device pixels, scaled from the original on first use. `None` when the
+    /// asset is missing or unreadable, which the caller draws as a placeholder.
+    fn get(&mut self, name: &str, size: (u32, u32)) -> Option<&Pixmap> {
+        self.tick += 1;
+        let tick = self.tick;
+        if !self.originals.contains_key(name) {
+            let dir = self.dir.clone()?;
+            let pixmap = crate::asset::load(&dir, name);
+            let bytes = pixmap.as_ref().map_or(0, |p| p.data().len());
+            self.bytes += bytes;
+            self.originals
+                .insert(name.to_string(), Original { pixmap, used: tick });
+            self.evict();
+        }
+        if size.0 == 0 || size.1 == 0 {
+            let original = self.originals.get_mut(name)?;
+            original.used = tick;
+            return original.pixmap.as_ref();
+        }
+        let key = (name.to_string(), size.0, size.1);
+        if !self.scaled.contains_key(&key) {
+            // The scaled copy is built from the original while nothing else borrows the cache: the
+            // three maps are disjoint fields, but a single `&mut self` for the insert would hold the
+            // original's borrow across it.
+            let out = {
+                let original = self.originals.get(name)?;
+                let source = original.pixmap.as_ref()?;
+                let mut out = Pixmap::new(size.0, size.1)?;
+                let scale = Transform::from_scale(
+                    size.0 as f32 / source.width() as f32,
+                    size.1 as f32 / source.height() as f32,
+                );
+                out.as_mut().draw_pixmap(
+                    0,
+                    0,
+                    source.as_ref(),
+                    &PixmapPaint {
+                        quality: tiny_skia::FilterQuality::Bilinear,
+                        ..Default::default()
+                    },
+                    scale,
+                    None,
+                );
+                out
+            };
+            self.bytes += out.data().len();
+            self.scaled.insert(
+                key.clone(),
+                CachedPixmap {
+                    pixmap: out,
+                    used: tick,
+                },
+            );
+            self.evict();
+        }
+        let entry = self.scaled.get_mut(&key)?;
+        entry.used = tick;
+        Some(&entry.pixmap)
+    }
+
+    /// Drop the least recently used pixmap until the budget holds. Scaled copies go first: an
+    /// original can be re-read from disk when it is not the picture being drawn, a scaled copy is
+    /// always derived. The entry just made is the newest, so it is never the one dropped.
+    fn evict(&mut self) {
+        while self.bytes > IMAGE_CACHE_BYTES {
+            let scaled = self
+                .scaled
+                .iter()
+                .map(|(key, entry)| (key.clone(), entry.used))
+                .min_by_key(|(_, used)| *used);
+            if let Some((key, used)) = scaled
+                && used < self.tick
+            {
+                if let Some(gone) = self.scaled.remove(&key) {
+                    self.bytes = self.bytes.saturating_sub(gone.pixmap.data().len());
+                }
+                continue;
+            }
+            let original = self
+                .originals
+                .iter()
+                .map(|(name, entry)| {
+                    (
+                        name.clone(),
+                        entry.used,
+                        entry.pixmap.as_ref().map(|p| p.data().len()).unwrap_or(0),
+                    )
+                })
+                .min_by_key(|(_, used, _)| *used);
+            match original {
+                Some((name, used, bytes)) if used < self.tick => {
+                    self.originals.remove(&name);
+                    self.bytes = self.bytes.saturating_sub(bytes);
+                }
+                _ => break,
+            }
+        }
+    }
 }
 
 /// Clear `pixmap` and paint the chosen backdrop. `scale` is the output's device scale and `view`
@@ -1882,6 +2032,7 @@ impl Renderer {
             cache: SwashCache::new(),
             toolbar_cache: Vec::new(),
             ai_measure: AiMeasureCache::default(),
+            images: ImageCache::default(),
         }
     }
 
@@ -2093,7 +2244,14 @@ impl Renderer {
                         if let Some(s) = ann.shapes.get(*i) {
                             let copy = transform.shape(s);
                             if Self::in_view(screen, copy.paint_bounds(), surface) {
-                                draw_shape(&mut pixmap, &copy, screen, Ink::Sketch(s.seed()));
+                                // A picture is blitted from the asset cache; every other kind keeps
+                                // the uncached mark the gesture has always drawn, so a drag cannot
+                                // change what a shape looks like.
+                                if copy.kind == ShapeKind::Image {
+                                    self.draw_image(&mut pixmap, &copy, screen);
+                                } else {
+                                    draw_shape(&mut pixmap, &copy, screen, Ink::Sketch(s.seed()));
+                                }
                             }
                         }
                     }
@@ -2838,7 +2996,7 @@ impl Renderer {
             if !Self::in_view(screen, s.paint_bounds(), surface) {
                 continue;
             }
-            draw_shape_cached(pixmap, s, screen, sketch);
+            self.draw_shape_live(pixmap, s, screen, sketch);
         }
         for (index, item) in ann.texts.iter().enumerate() {
             // The box under edit is the overlay's, and a box a gesture is dragging is drawn with
@@ -6553,6 +6711,7 @@ fn draw_icon(
         draw_shape(
             pixmap,
             &Shape {
+                file: None,
                 roundness: None,
                 points: Vec::new(),
                 kind,
@@ -7086,6 +7245,8 @@ pub fn sketched_shape(s: &Shape, seed: u64) -> Vec<Seg> {
                 seed,
             )
         }
+        // An image is painted from its asset into the box; there is no outline to trace.
+        ShapeKind::Image => Vec::new(),
         ShapeKind::Line | ShapeKind::Arrow => {
             let vertices = s.linear_vertices();
             let mut segs = if s.is_round() {
@@ -7153,6 +7314,134 @@ const HEAD_SALT: u64 = 0x9ddf_ea08_eb38_2d69;
 
 fn draw_shape(pixmap: &mut PixmapMut, s: &Shape, screen: Screen, ink: Ink) {
     draw_shape_with(pixmap, s, screen, ink, None);
+}
+
+impl Renderer {
+    /// Where the assets the document names live. The renderer only reads them; writing is the asset
+    /// store's job at import.
+    pub fn set_assets(&mut self, dir: PathBuf) {
+        self.images.set_dir(dir);
+    }
+
+    /// One shape as a frame draws it: a picture from the asset cache, everything else from the
+    /// sketch cache. Both the committed raster and a live gesture go through here, so a picture
+    /// under the pointer is the same picture the release writes.
+    fn draw_shape_live(
+        &mut self,
+        pixmap: &mut PixmapMut,
+        s: &Shape,
+        screen: Screen,
+        sketch: &mut SketchCache,
+    ) {
+        if s.kind == ShapeKind::Image {
+            self.draw_image(pixmap, s, screen);
+        } else {
+            draw_shape_cached(pixmap, s, screen, sketch);
+        }
+    }
+
+    /// A picture in its box at `screen`. The pixels are asked for at exactly the box's device size,
+    /// so this is one blit; a shape whose asset is gone (or was never written) is a placeholder
+    /// rather than an empty rectangle, because an empty rectangle and a white picture look alike.
+    fn draw_image(&mut self, pixmap: &mut PixmapMut, s: &Shape, screen: Screen) {
+        let box_ = rect_of(s.from, s.to);
+        if box_.w < 0.5 || box_.h < 0.5 {
+            return;
+        }
+        let origin = screen.point([box_.x, box_.y]);
+        let w_px = (box_.w * screen.scale).round().max(1.0) as u32;
+        let h_px = (box_.h * screen.scale).round().max(1.0) as u32;
+        let turn = s.turn_angle().to_degrees();
+        let spin = if turn == 0.0 {
+            Transform::identity()
+        } else {
+            Transform::from_rotate_at(turn, w_px as f32 / 2.0, h_px as f32 / 2.0)
+        };
+        let transform = Transform::from_translate(origin[0], origin[1]).pre_concat(spin);
+        let source = s
+            .file
+            .as_deref()
+            .and_then(|name| self.images.get(name, (w_px, h_px)));
+        match source {
+            Some(bitmap) => {
+                let paint = PixmapPaint {
+                    quality: tiny_skia::FilterQuality::Bilinear,
+                    ..Default::default()
+                };
+                pixmap.draw_pixmap(0, 0, bitmap.as_ref(), &paint, transform, None);
+            }
+            None => self.draw_missing_image(pixmap, screen, box_, (w_px as f32, h_px as f32), spin),
+        }
+    }
+
+    /// The dashed box and label of an image whose asset is not on disk. Drawn in device space from
+    /// the box's own device size, so the dashes do not change length with the zoom.
+    fn draw_missing_image(
+        &mut self,
+        pixmap: &mut PixmapMut,
+        screen: Screen,
+        box_: Rect,
+        size: (f32, f32),
+        spin: Transform,
+    ) {
+        let (w, h) = size;
+        let c = parse_hex(MISSING_IMAGE_INK);
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(c[0], c[1], c[2], c[3]);
+        paint.anti_alias = true;
+        let stroke = SkStroke {
+            width: (1.5 * screen.scale).max(1.0),
+            line_cap: LineCap::Butt,
+            ..Default::default()
+        };
+        let origin = screen.point([box_.x, box_.y]);
+        let (dash, gap) = (6.0 * screen.scale, 4.0 * screen.scale);
+        let mut pb = PathBuilder::new();
+        let sides = [
+            ([0.0, 0.0], [w, 0.0]),
+            ([w, 0.0], [w, h]),
+            ([w, h], [0.0, h]),
+            ([0.0, h], [0.0, 0.0]),
+        ];
+        for (from, to) in sides {
+            let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+            let len = (dx * dx + dy * dy).sqrt();
+            if len <= f32::EPSILON {
+                continue;
+            }
+            let (ux, uy) = (dx / len, dy / len);
+            let mut at = 0.0;
+            while at < len {
+                let end = (at + dash).min(len);
+                pb.move_to(from[0] + ux * at, from[1] + uy * at);
+                pb.line_to(from[0] + ux * end, from[1] + uy * end);
+                at = end + gap;
+            }
+        }
+        let transform = Transform::from_translate(origin[0], origin[1]).pre_concat(spin);
+        if let Some(path) = pb.finish() {
+            pixmap.stroke_path(&path, &paint, &stroke, transform, None);
+        }
+        // The words are drawn unrotated and clipped to the box: they are a diagnostic, and a turned
+        // label is harder to read than a straight one.
+        let (tw, th) = self.measure_text(MISSING_IMAGE_LABEL, MISSING_IMAGE_TEXT, None);
+        let item = TextItem {
+            x: box_.x + box_.w / 2.0 - tw / 2.0,
+            y: box_.y + box_.h / 2.0 - th / 2.0,
+            color: MISSING_IMAGE_INK.to_string(),
+            size: MISSING_IMAGE_TEXT,
+            text: MISSING_IMAGE_LABEL.to_string(),
+            link: None,
+            container: None,
+        };
+        let clip = Rect {
+            x: origin[0],
+            y: origin[1],
+            w,
+            h,
+        };
+        self.draw_text_clipped(pixmap, &item, screen, None, None, Some(clip));
+    }
 }
 
 /// The committed path: the same drawing, with the hand-drawn commands taken from the frame's
@@ -7297,6 +7586,8 @@ fn sketch_fill_path(s: &Shape, screen: Screen) -> Option<tiny_skia::Path> {
                 s.seed(),
             )
         }
+        // A picture is not filled: its own pixels are the fill.
+        ShapeKind::Image => return None,
         ShapeKind::Line | ShapeKind::Arrow => return None,
     };
     if canvas.len() < 3 {
@@ -7396,6 +7687,8 @@ fn draw_exact_shape(
     stroke: &SkStroke,
 ) {
     match s.kind {
+        // An image's pixels are its body; the exact path draws nothing over them.
+        ShapeKind::Image => {}
         ShapeKind::Circle | ShapeKind::Rect | ShapeKind::Diamond => {
             if let Some(path) = closed_shape_path(s, screen) {
                 pixmap.stroke_path(&path, paint, stroke, Transform::identity(), None);
@@ -8272,6 +8565,7 @@ mod tests {
     #[test]
     fn a_snap_marks_its_target_and_its_endpoint() {
         let target = Shape {
+            file: None,
             roundness: None,
             points: Vec::new(),
             kind: ShapeKind::Rect,
@@ -8289,6 +8583,7 @@ mod tests {
         ann.add_shape(target.clone());
         let overlay = Overlay {
             shape: Some(Shape {
+                file: None,
                 roundness: None,
                 points: Vec::new(),
                 kind: ShapeKind::Line,
@@ -8344,6 +8639,7 @@ mod tests {
     #[test]
     fn a_live_connector_joins_the_transient_damage() {
         let connector = Shape {
+            file: None,
             roundness: None,
             points: Vec::new(),
             kind: ShapeKind::Line,
@@ -9592,6 +9888,7 @@ mod tests {
         // a document that already holds it.
         let held = [ItemId::Shape(0)];
         let shape = Shape {
+            file: None,
             roundness: None,
             points: Vec::new(),
             kind: ShapeKind::Circle,

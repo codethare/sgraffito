@@ -220,7 +220,7 @@ python3 -c "
 import json,os,pathlib
 root=pathlib.Path(os.environ['XDG_DATA_HOME'])/'sgraffito'
 d=json.load(open(root/'annotations.json'))
-assert d['version']==8, d['version']
+assert d['version']==9, d['version']
 # The seed file is version 3, so this is the migration as well: each old output bucket came back as a
 # board of the same name, and `clear` emptied them without forgetting the names.
 assert sorted(d['boards'])==['HEADLESS-1','HEADLESS-2'], sorted(d['boards'])

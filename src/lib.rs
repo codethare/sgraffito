@@ -2,6 +2,7 @@
 
 pub mod ai;
 pub mod app;
+pub mod asset;
 pub mod canvas;
 pub mod config;
 pub mod input;

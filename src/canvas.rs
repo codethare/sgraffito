@@ -556,6 +556,10 @@ pub enum ShapeKind {
     Diamond,
     Line,
     Arrow,
+    /// A picture inside a box. It behaves as a closed figure — a press on its inside picks it, a
+    /// connector binds to its edge — but it is painted from an asset rather than a stroke, and it is
+    /// never sketched by hand.
+    Image,
 }
 
 impl ShapeKind {
@@ -563,7 +567,7 @@ impl ShapeKind {
     pub fn is_closed(self) -> bool {
         matches!(
             self,
-            ShapeKind::Circle | ShapeKind::Rect | ShapeKind::Diamond
+            ShapeKind::Circle | ShapeKind::Rect | ShapeKind::Diamond | ShapeKind::Image
         )
     }
 }
@@ -614,6 +618,11 @@ pub struct Shape {
     /// The colour inside a closed shape, set by the bucket. `None` leaves the inside clear.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<String>,
+    /// The asset an image paints, named by the digest of its stored bytes. `None` on every shape that
+    /// draws a stroke, and on an image whose asset was never written — the frame draws a placeholder
+    /// for it rather than an empty box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// Whether the outline is a figure — the geometry's own edges, no hand trace. The AI tool's map is
     /// a figure: it is read for the structure the model answered with, not sketched with the pen. Every
     /// shape drawn by hand leaves this false, and a file written before the flag existed loads the same.
@@ -1693,7 +1702,7 @@ impl Shape {
         let (dx, dy) = ((p[0] - cx) / (box_.w / 2.0), (p[1] - cy) / (box_.h / 2.0));
         match self.kind {
             ShapeKind::Circle => dx * dx + dy * dy <= 1.0,
-            ShapeKind::Rect => box_.contains(p[0], p[1]),
+            ShapeKind::Rect | ShapeKind::Image => box_.contains(p[0], p[1]),
             ShapeKind::Diamond => dx.abs() + dy.abs() <= 1.0,
             ShapeKind::Line | ShapeKind::Arrow => false,
         }
@@ -1753,7 +1762,7 @@ impl Shape {
                 };
                 [centre[0] + u * half[0], centre[1] + v * half[1]]
             }
-            ShapeKind::Rect => {
+            ShapeKind::Rect | ShapeKind::Image => {
                 let corners = [
                     [box_.x, box_.y],
                     [box_.x + box_.w, box_.y],
@@ -1832,7 +1841,7 @@ impl Shape {
                 }
                 // Scale the direction until its larger component reaches the box side: the point
                 // where the ray leaves a rectangle is the first side it crosses.
-                ShapeKind::Rect => {
+                ShapeKind::Rect | ShapeKind::Image => {
                     let t = 1.0 / u.abs().max(v.abs());
                     (u * t, v * t)
                 }
@@ -2027,7 +2036,7 @@ impl Shape {
     pub fn label_wrap(&self) -> Option<f32> {
         let (_, half) = self.box_geometry();
         let inner_width = match self.kind {
-            ShapeKind::Rect => 2.0 * half[0],
+            ShapeKind::Rect | ShapeKind::Image => 2.0 * half[0],
             ShapeKind::Circle => half[0] * std::f32::consts::SQRT_2,
             ShapeKind::Diamond => half[0],
             ShapeKind::Line | ShapeKind::Arrow => return None,
@@ -2100,7 +2109,9 @@ impl Shape {
                 ((half[0] * cos).powi(2) + (half[1] * sin).powi(2)).sqrt(),
                 ((half[0] * sin).powi(2) + (half[1] * cos).powi(2)).sqrt(),
             ),
-            ShapeKind::Rect => (half[0] * cx + half[1] * sx, half[0] * sx + half[1] * cx),
+            ShapeKind::Rect | ShapeKind::Image => {
+                (half[0] * cx + half[1] * sx, half[0] * sx + half[1] * cx)
+            }
             ShapeKind::Diamond => (
                 (half[0] * cx).max(half[1] * sx),
                 (half[0] * sx).max(half[1] * cx),
@@ -2133,6 +2144,7 @@ impl Shape {
             ShapeKind::Diamond => 3,
             ShapeKind::Line => 4,
             ShapeKind::Arrow => 5,
+            ShapeKind::Image => 6,
         };
         crate::sketch::seed_for(kind, &self.color, self.width, self.from)
     }
@@ -2155,7 +2167,7 @@ impl Shape {
                     [cx + t.cos() * w / 2.0, cy + t.sin() * h / 2.0]
                 })
                 .collect(),
-            ShapeKind::Rect => vec![[x, y], [x1, y], [x1, y1], [x, y1], [x, y]],
+            ShapeKind::Rect | ShapeKind::Image => vec![[x, y], [x1, y], [x1, y1], [x, y1], [x, y]],
             ShapeKind::Diamond => vec![[cx, y], [x1, cy], [cx, y1], [x, cy], [cx, y]],
             ShapeKind::Line => self.linear_vertices(),
             ShapeKind::Arrow => {
@@ -2231,7 +2243,7 @@ impl Shape {
                 let v = ((p[1] - centre[1]) / half[1]).abs();
                 u + v <= 1.0 + 1e-4
             }
-            ShapeKind::Rect => {
+            ShapeKind::Rect | ShapeKind::Image => {
                 p[0] >= box_.x - 0.01
                     && p[0] <= box_.x + box_.w + 0.01
                     && p[1] >= box_.y - 0.01
@@ -3430,7 +3442,9 @@ pub fn constrained_drag(
                 origin[1] + length * step.sin(),
             ]
         }
-        ShapeKind::Circle | ShapeKind::Rect | ShapeKind::Diamond => snap_square(origin, at),
+        ShapeKind::Circle | ShapeKind::Rect | ShapeKind::Diamond | ShapeKind::Image => {
+            snap_square(origin, at)
+        }
     }
 }
 

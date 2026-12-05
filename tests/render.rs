@@ -1765,6 +1765,7 @@ fn the_default_view_draws_what_no_view_drew() {
             container: None,
         }],
         shapes: vec![Shape {
+            file: None,
             kind: ShapeKind::Circle,
             color: "#33d17a".into(),
             width: 3.0,
@@ -2619,6 +2620,7 @@ fn a_shape_is_drawn_as_a_hand_drawn_outline() {
         strokes: vec![],
         texts: vec![],
         shapes: vec![Shape {
+            file: None,
             kind: ShapeKind::Rect,
             color: "#3584e4".into(),
             width: 3.0,
@@ -2660,6 +2662,7 @@ fn sole_shape(shape: Shape) -> Board {
 
 fn rect_shape(from: [f32; 2], to: [f32; 2]) -> Shape {
     Shape {
+        file: None,
         roundness: None,
         points: Vec::new(),
         kind: ShapeKind::Rect,
@@ -2916,6 +2919,7 @@ fn a_rounded_outline_traces_within_the_slack_of_its_box() {
 fn two_elements_sharing_a_segment_draw_the_same_wobble_there() {
     let shared = [[40.0, 40.0], [160.0, 40.0]];
     let line = |colour: &str, tail: [f32; 2]| Shape {
+        file: None,
         kind: ShapeKind::Line,
         color: colour.into(),
         width: 3.0,
@@ -4275,6 +4279,7 @@ fn a_bound_label_wraps_and_centres_inside_each_closed_container() {
         (ShapeKind::Diamond, 110.0 - 16.0),
     ] {
         let shape = Shape {
+            file: None,
             roundness: None,
             kind,
             color: "#ffffff".into(),
@@ -4345,6 +4350,7 @@ fn a_bound_label_wraps_and_centres_inside_each_closed_container() {
 fn linear_edit_mode_promotes_interior_vertices() {
     let (w, h) = (220u32, 120u32);
     let line = Shape {
+        file: None,
         roundness: None,
         kind: ShapeKind::Line,
         color: "#e01b24".into(),
@@ -4387,6 +4393,7 @@ fn linear_edit_mode_promotes_interior_vertices() {
 fn a_rounded_line_curves_through_the_bend() {
     let (w, h) = (220u32, 140u32);
     let line = |roundness| Shape {
+        file: None,
         roundness,
         points: vec![[100.0, 30.0]],
         kind: ShapeKind::Line,
@@ -4437,6 +4444,7 @@ fn a_rounded_line_curves_through_the_bend() {
 fn a_selected_line_keeps_the_frame_and_rotation_handle() {
     let (w, h) = (220u32, 140u32);
     let line = Shape {
+        file: None,
         roundness: None,
         kind: ShapeKind::Line,
         color: "#e01b24".into(),
@@ -5621,6 +5629,7 @@ fn an_exact_capsule_keeps_the_machine_outline() {
     let mut buf = buffer(w, h);
     let mut board = ann(vec![], vec![]);
     board.shapes.push(Shape {
+        file: None,
         kind: ShapeKind::Rect,
         color: "#ff0000".into(),
         width: 2.4,
@@ -5693,6 +5702,7 @@ fn a_capsules_fill_follows_the_hand_drawn_outline() {
     let mut buf = buffer(w, h);
     let mut board = ann(vec![], vec![]);
     board.shapes.push(Shape {
+        file: None,
         kind: ShapeKind::Rect,
         // The stroke is invisible: this measures the fill's own silhouette, not the border over it.
         color: "#ff000000".into(),
@@ -5741,5 +5751,121 @@ fn a_capsules_fill_follows_the_hand_drawn_outline() {
         (1.5..=5.0).contains(&farthest),
         "the fill reaches {farthest:.2} px past the exact capsule: under 1.5 it is the machine curve \
          (a crisp edge inside the stroke), over 5 it spills"
+    );
+}
+
+// --- pictures ---------------------------------------------------------------------------------
+
+/// A small opaque PNG whose pixels are `color`, made with the same encoder the importer uses.
+fn png_bytes(color: &[f32; 4], side: u32) -> Vec<u8> {
+    let mut pixmap = tiny_skia::Pixmap::new(side, side).expect("a pixmap");
+    pixmap.fill(tiny_skia::Color::from_rgba(color[0], color[1], color[2], color[3]).unwrap());
+    pixmap.encode_png().expect("a PNG")
+}
+
+fn image_shape(from: [f32; 2], to: [f32; 2], file: Option<String>) -> Shape {
+    Shape {
+        file,
+        roundness: None,
+        points: Vec::new(),
+        kind: ShapeKind::Image,
+        color: "#000000".into(),
+        width: 0.0,
+        from,
+        to,
+        rotate: 0.0,
+        id: 1,
+        attach: [None, None],
+        fill: None,
+        exact: false,
+    }
+}
+
+fn assets_for(tag: &str, bytes: &[u8]) -> (std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("sgraffito-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temp asset dir");
+    let name = sgraffito::asset::import(&dir, bytes)
+        .expect("the picture imports")
+        .name;
+    (dir, name)
+}
+
+#[test]
+fn an_image_paints_its_picture_inside_its_box() {
+    let (w, h) = (200u32, 160u32);
+    let (dir, name) = assets_for("image-paint", &png_bytes(&[1.0, 0.0, 0.0, 1.0], 8));
+    let mut buf = buffer(w, h);
+    let board = sole_shape(image_shape(
+        [40.0, 30.0],
+        [160.0, 130.0],
+        Some(name.clone()),
+    ));
+    let mut renderer = Renderer::new();
+    renderer.set_assets(dir.clone());
+    renderer.render(
+        &mut buf,
+        w,
+        h,
+        1.0,
+        View::default(),
+        &board,
+        &Overlay::default(),
+        None,
+    );
+    assert!(
+        sgraffito::asset::load(&dir, &name).is_some(),
+        "the asset does not decode back from disk"
+    );
+    // The buffer a frame hands the compositor is in the shm's byte order, where the picture's own
+    // red sits after `swap_rb`.
+    DamageRegion::All.swap_rb(&mut buf, w, h);
+    let red = |x: u32, y: u32| {
+        let i = ((y * w + x) * 4) as usize;
+        buf[i + 2] > 180 && buf[i] < 60 && buf[i + 1] < 60
+    };
+    assert!(red(100, 80), "the picture is not painted in its box");
+    assert!(red(45, 35), "the picture does not reach its own corner");
+    assert!(!red(20, 80), "the picture paints outside its box");
+    assert!(!red(100, 145), "the picture paints below its box");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_image_with_no_asset_paints_a_placeholder_rather_than_nothing() {
+    let (w, h) = (200u32, 160u32);
+    let missing = "0".repeat(64);
+    let mut buf = buffer(w, h);
+    let board = sole_shape(image_shape([40.0, 30.0], [160.0, 130.0], Some(missing)));
+    let mut renderer = Renderer::new();
+    renderer.set_assets(std::env::temp_dir().join("sgraffito-no-such-assets"));
+    renderer.render(
+        &mut buf,
+        w,
+        h,
+        1.0,
+        View::default(),
+        &board,
+        &Overlay::default(),
+        None,
+    );
+    let painted: Vec<(u32, u32)> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .filter(|(x, y)| alpha(&buf, w, *x, *y) > 0)
+        .collect();
+    // The dashes sit on the box's own edges and the words inside it: a dashed frame, not an empty
+    // rectangle and not a filled one.
+    assert!(
+        painted.iter().any(|(x, y)| *x == 40 && *y > 30 && *y < 130),
+        "the placeholder has no left edge"
+    );
+    let inside = painted
+        .iter()
+        .filter(|(x, y)| (45..155).contains(x) && (35..125).contains(y))
+        .count();
+    assert!(inside > 0, "the placeholder has no label");
+    assert!(
+        inside < 4000,
+        "the placeholder fills its box rather than outlining it: {inside} pixels"
     );
 }

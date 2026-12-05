@@ -115,12 +115,15 @@ pub(crate) struct LinearDrag {
     origin: [f32; 2],
 }
 
-/// Where a clipboard read that finished off the event loop should land: in the text box being
-/// edited, or as a new text box on the current board.
+/// What a clipboard read that finished off the event loop carried: text for the box being edited,
+/// text for a new box, a picture's own bytes, or the path a file manager copied (it publishes a
+/// `text/uri-list` rather than the file).
 #[derive(Debug)]
-pub(crate) enum PastedText {
+pub(crate) enum Pasted {
     Edit(String),
     Canvas(String),
+    Image(Vec<u8>),
+    Uri(String),
 }
 
 /// Whether `previous` and a press now on `index` at `point` are a double click rather than two
@@ -174,8 +177,8 @@ impl Mode {
     }
 }
 
-/// A single command line from the control socket.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A single command line from the control socket. Not `Eq`: an image is placed at a float point.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Toggle,
     Edit,
@@ -187,10 +190,58 @@ pub enum Command {
     NewBoard(Option<String>),
     /// Open the AI mind-map panel on the focused screen.
     Ai,
+    /// Place a PNG on a board, at a canvas point or at the viewport's centre.
+    Image {
+        path: String,
+        at: Option<[f32; 2]>,
+        board: Option<String>,
+    },
     /// List every board, with the one picked last marked.
     Boards,
     /// Whether every screen shows the board picked on any of them.
     Share(bool),
+}
+
+/// `image <path> [--at x y] [--board name]`. The path runs to the first flag, so a picture whose
+/// name has spaces in it is one argument rather than five.
+fn parse_image(rest: &str) -> Result<Command, String> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Err("image needs a path".into());
+    }
+    let flags_at = rest.find(" --").unwrap_or(rest.len());
+    let path = rest[..flags_at].trim();
+    if path.is_empty() {
+        return Err("image needs a path".into());
+    }
+    let mut at = None;
+    let mut board = None;
+    let mut flags = rest[flags_at..].split_whitespace();
+    while let Some(flag) = flags.next() {
+        match flag {
+            "--at" => {
+                let x = flags
+                    .next()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .ok_or("--at needs two numbers")?;
+                let y = flags
+                    .next()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .ok_or("--at needs two numbers")?;
+                at = Some([x, y]);
+            }
+            "--board" => {
+                let name = flags.next().ok_or("--board needs a name")?;
+                board = Some(name.to_string());
+            }
+            other => return Err(format!("unknown image flag {other}")),
+        }
+    }
+    Ok(Command::Image {
+        path: path.to_string(),
+        at,
+        board,
+    })
 }
 
 impl Command {
@@ -203,6 +254,7 @@ impl Command {
             "clear" => Ok(Command::Clear),
             "boards" => Ok(Command::Boards),
             "ai" => Ok(Command::Ai),
+            other if other.starts_with("image ") => parse_image(other.trim_start_matches("image ")),
             "" => Err("empty command".into()),
             other => {
                 if let Some(rest) = other.strip_prefix("board ") {
@@ -457,8 +509,8 @@ pub struct App {
     /// The compositor's current selection, replaced on every selection event.
     pub(crate) selection: Option<SelectionOffer>,
     /// Pasted text, read off the event loop by a thread and drained by `tick`.
-    pub(crate) paste_tx: mpsc::Sender<PastedText>,
-    pub(crate) pasted: mpsc::Receiver<PastedText>,
+    pub(crate) paste_tx: mpsc::Sender<Pasted>,
+    pub(crate) pasted: mpsc::Receiver<Pasted>,
     pub(crate) ping: Ping,
     /// Whether `Ctrl` is held, which is what makes `V` a paste.
     pub(crate) ctrl: bool,
@@ -857,6 +909,15 @@ impl App {
             frames_drawn: 0,
             frame_window: Instant::now(),
         };
+        // The pictures the document names are read from beside the boards, and one no board names
+        // any more is removed now: the undo history that could still need it did not survive the
+        // restart.
+        let assets = store::assets_dir(&app.path);
+        app.renderer.set_assets(assets.clone());
+        let swept = crate::asset::sweep(&assets, &app.doc);
+        if swept > 0 {
+            log(&format!("removed {swept} unreferenced pictures"));
+        }
         app.bind_text_input_manager();
         app.bind_cursor_shape();
         app.bind_pointer_gestures();
@@ -1803,6 +1864,93 @@ impl App {
         }
         self.refresh_all_bound_labels(key);
         log("duplicated selection");
+    }
+
+    /// Put a picture on a board: import its bytes into the asset store, place the shape, select it,
+    /// and arm the select tool so it can be moved at once. One undo step, like any other gesture.
+    ///
+    /// `at` is a canvas point; without one the shape is centred on the viewport the acting output
+    /// shows. `board` names the board to draw on, and defaults to that output's own.
+    pub(crate) fn insert_image(
+        &mut self,
+        bytes: Vec<u8>,
+        at: Option<[f32; 2]>,
+        acting: Option<u32>,
+        board: Option<&str>,
+    ) -> Result<(), String> {
+        if self.mode != Mode::Edit {
+            return Err("not editing".into());
+        }
+        let key = acting
+            .or(self.keyboard_focus)
+            .or_else(|| self.outputs.keys().copied().min())
+            .ok_or_else(|| "no screen".to_string())?;
+        let dir = store::assets_dir(&self.path);
+        let imported = crate::asset::import(&dir, &bytes)?;
+        let Some(out) = self.outputs.get(&key) else {
+            return Err("no screen".into());
+        };
+        let board_name = board.map_or_else(|| out.board().to_string(), str::to_string);
+        if !self.doc.boards.contains_key(&board_name) {
+            return Err("no such board".into());
+        }
+        let (width, height) = (out.width as f32, out.height as f32);
+        let view = out.view;
+        // Natural size in canvas units, so a picture is sharp at 1:1 on the screen it was placed on,
+        // capped to most of the viewport's height: a screenshot dropped in should not arrive larger
+        // than the screen it is looked at on.
+        let visible_h = height / (out.scale * view.zoom).max(0.01);
+        let mut w = imported.width as f32;
+        let mut h = imported.height as f32;
+        let cap = visible_h * IMAGE_INSERT_CAP;
+        if h > cap && h > 0.0 {
+            let scale = cap / h;
+            w *= scale;
+            h *= scale;
+        }
+        let centre = at.unwrap_or_else(|| view.to_canvas([width / 2.0, height / 2.0]));
+        let shape = Shape {
+            kind: ShapeKind::Image,
+            // An image has no ink of its own: this colour is never drawn, and a recolour of the
+            // selection writes it harmlessly.
+            color: "#000000".to_string(),
+            width: 0.0,
+            from: [centre[0] - w / 2.0, centre[1] - h / 2.0],
+            to: [centre[0] + w / 2.0, centre[1] + h / 2.0],
+            rotate: 0.0,
+            id: 0,
+            points: Vec::new(),
+            roundness: None,
+            attach: [None, None],
+            fill: None,
+            file: Some(imported.name.clone()),
+            exact: false,
+        };
+        let before = self.doc.clone();
+        let Some(ann) = self.doc.boards.get_mut(&board_name) else {
+            return Err("no such board".into());
+        };
+        let (ids, box_) = ann.append(&Board {
+            shapes: vec![shape],
+            ..Default::default()
+        });
+        if ids.is_empty() {
+            return Err("the picture could not be placed".into());
+        }
+        self.undo.record(before, &self.doc);
+        self.tool = Tool::Selection;
+        self.set_selection(key, ids, None);
+        match box_ {
+            Some(box_) => self.doc_changed_at(key, box_),
+            None => self.doc_changed(),
+        }
+        self.refresh_all_bound_labels(key);
+        self.refresh_toolbar();
+        log(&format!(
+            "inserted image {} ({}x{}) on {board_name}",
+            imported.name, imported.width, imported.height
+        ));
+        Ok(())
     }
 
     /// Ask the compositor for its current selection. There is no in-app element clipboard to take
@@ -5356,6 +5504,7 @@ impl App {
             return;
         };
         out.overlay.shape = Some(Shape {
+            file: None,
             roundness: (self.roundness && matches!(kind, ShapeKind::Line | ShapeKind::Arrow))
                 .then_some(2),
             points: Vec::new(),
@@ -5662,6 +5811,13 @@ impl App {
                     "error: no screen".into()
                 }
             }
+            Command::Image { path, at, board } => match std::fs::read(&path) {
+                Ok(bytes) => match self.insert_image(bytes, at, None, board.as_deref()) {
+                    Ok(()) => "ok".into(),
+                    Err(e) => format!("error: {e}"),
+                },
+                Err(e) => format!("error: {e}"),
+            },
             Command::Clear => {
                 self.end_text_edit();
                 // `clear` empties the document, so a gesture still holding elements of it is
@@ -6299,6 +6455,80 @@ pub fn ease_out(t: f32) -> f32 {
 /// not be able to grow this one without bound.
 pub const MAX_PASTE_BYTES: u64 = 256 * 1024;
 
+/// How much of the viewport's height an inserted picture may take. A screenshot is placed at its
+/// natural size, and a 4K one on a 1080p screen would arrive larger than the screen and half off it.
+pub const IMAGE_INSERT_CAP: f32 = 0.6;
+
+/// Which reader a chosen MIME type needs: a picture's own bytes, a file link, or text.
+#[derive(Clone, Copy)]
+pub(crate) enum PasteKind {
+    Image,
+    Uri,
+    Text,
+}
+
+/// The picture type to ask a selection for. PNG only: it is the one format the app decodes, and a
+/// JPEG is refused with a message rather than transcoded (ADR 0001).
+pub fn image_mime(mime_types: &[String]) -> Option<String> {
+    mime_types
+        .iter()
+        .find(|offered| offered.eq_ignore_ascii_case("image/png"))
+        .cloned()
+}
+
+/// The type a file manager publishes when a file is copied: its path, not its bytes.
+pub fn uri_mime(mime_types: &[String]) -> Option<String> {
+    mime_types
+        .iter()
+        .find(|offered| offered.eq_ignore_ascii_case("text/uri-list"))
+        .cloned()
+}
+
+/// The `file://` line of a `text/uri-list`: the first that names a local path. Comment lines start
+/// with `#`, and a host other than an empty one or `localhost` is another machine.
+pub fn uri_path(list: &str) -> Option<std::path::PathBuf> {
+    for line in list.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let rest = line.strip_prefix("file://")?;
+        let path = match rest.strip_prefix('/') {
+            Some(path) => format!("/{path}"),
+            None => match rest.split_once('/') {
+                Some((host, path)) if host.is_empty() || host.eq_ignore_ascii_case("localhost") => {
+                    format!("/{path}")
+                }
+                _ => continue,
+            },
+        };
+        return Some(std::path::PathBuf::from(percent_decode(&path)));
+    }
+    None
+}
+
+/// A MIME body's `%XX` escapes, which a file manager writes for every space and non-ASCII byte. An
+/// invalid escape is kept as it is: a path that names a file beats a dropped one.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// The plain-text type to ask a selection for, best first: what GTK and Qt offer first, then the
 /// `UTF8_STRING` older toolkits also publish, then plain `text/plain`.
 pub fn text_mime(mime_types: &[String]) -> Option<String> {
@@ -6311,6 +6541,18 @@ pub fn text_mime(mime_types: &[String]) -> Option<String> {
                 .any(|offered| offered.eq_ignore_ascii_case(want))
         })
         .map(|want| (*want).to_string())
+}
+
+/// How much of a pasted picture is read. One byte over the import cap, so an oversized paste is
+/// refused by the importer with its own message rather than truncated into a corrupt PNG.
+pub const MAX_IMAGE_PASTE_BYTES: u64 = crate::asset::MAX_ASSET_BYTES as u64 + 1;
+
+/// Read a selection as picture bytes, capped so a clipboard owner cannot exhaust memory before the
+/// importer gets to reject it.
+pub fn read_image(reader: impl Read) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let _ = reader.take(MAX_IMAGE_PASTE_BYTES).read_to_end(&mut bytes);
+    bytes
 }
 
 /// Read a selection as text: capped, and without CR, so pasted CRLF text leaves no invisible

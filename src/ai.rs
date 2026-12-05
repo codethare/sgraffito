@@ -2934,6 +2934,7 @@ fn push_edge(
         None => unit(sub(*first, *last)),
     };
     board.shapes.push(Shape {
+        file: None,
         kind: ShapeKind::Line,
         color: color.to_string(),
         width: EDGE_STROKE,
@@ -2961,6 +2962,7 @@ fn push_edge(
 fn push_node(board: &mut Board, node: &Placed, color: &str, measure: &mut TextMeasure<'_>) {
     let tier = tier(node.depth);
     board.shapes.push(Shape {
+        file: None,
         kind: ShapeKind::Rect,
         color: color.to_string(),
         width: tier.stroke,
@@ -3537,6 +3539,7 @@ fn fishbone_board(
     ];
     // The spine hangs from the effect; its far end is free, which is what a spine is.
     board.shapes.push(Shape {
+        file: None,
         kind: ShapeKind::Line,
         color: color.to_string(),
         width: EDGE_STROKE,
@@ -3572,6 +3575,7 @@ fn fishbone_board(
         ];
         // The bone: from a point on the spine to the cause's box.
         board.shapes.push(Shape {
+            file: None,
             kind: ShapeKind::Line,
             color: color.to_string(),
             width: EDGE_STROKE,
@@ -4122,6 +4126,7 @@ mod tests {
     #[test]
     fn a_crossed_pair_of_edges_is_counted_and_a_shared_node_is_not() {
         let edge = |id: u64, a: u64, b: u64, from: [f32; 2], to: [f32; 2]| Shape {
+            file: None,
             kind: ShapeKind::Line,
             color: "#ffffff".into(),
             width: 1.5,

@@ -22,13 +22,13 @@ use crate::canvas::{Board, Doc};
 /// moves each board's record into its own file behind a small manifest. All of them are read,
 /// because an older file's missing fields default, and an older build reading a newer file would
 /// silently drop what it does not know on its next save — which is what the number is for.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 /// The oldest version whose files still load.
 pub const MIN_VERSION: u32 = 1;
 /// The newest schema this build can still read. Version 7 was the text-attachment build: its extra
 /// fields are ignored here, so a rollback must not turn a board file into a `.bak` and an empty
 /// document. Writes stay at [`VERSION`].
-pub const READABLE_VERSION: u32 = 8;
+pub const READABLE_VERSION: u32 = 9;
 pub const DEBOUNCE: Duration = Duration::from_secs(1);
 pub const RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -97,6 +97,17 @@ pub fn path() -> Option<PathBuf> {
     )
 }
 
+/// The folder the assets the document names live in, beside the boards. A picture is bytes the
+/// document must not carry (undo clones it), so a board names one by digest and this folder holds
+/// the file. See `src/asset.rs`.
+pub fn assets_dir(path: &Path) -> PathBuf {
+    path.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(ASSET_DIR)
+}
+
+const ASSET_DIR: &str = "assets";
+
 fn boards_dir(path: &Path) -> PathBuf {
     path.parent()
         .unwrap_or_else(|| Path::new("."))
@@ -162,7 +173,7 @@ fn migrate(path: &Path, doc: &Doc) {
     }
 }
 
-/// Decode either a legacy single-file document or a version-8 manifest. The filesystem is needed for
+/// Decode either a legacy single-file document or a version-9 manifest. The filesystem is needed for
 /// the manifest because each board lives in its own file.
 fn decode_any(path: &Path, raw: &[u8]) -> Result<(Doc, bool), String> {
     let value: serde_json::Value =

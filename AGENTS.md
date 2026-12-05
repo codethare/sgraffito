@@ -73,10 +73,15 @@ The online editor is the authority for feel; the source is the authority for mec
 
 ## Porting rules
 
-- **No new dependencies.** Reimplement the required math and behavior in the existing code. Do not
-  pull in React, Rough.js, perfect-freehand, `points-on-curve`, or Excalidraw packages.
-- **Preserve the annotation schema:** `VERSION = 6`, `READABLE_VERSION = 7`. New fields must be
-  optional and backward-compatible; older readers must still open the file.
+- **No new dependencies**, with one carve-out: a format **codec** — a crate that reads a file format
+  the app must accept — may be added when it is pure Rust, after an ADR in `docs/adr/` and a line in this
+  list. Registered: `png` through `tiny-skia`'s `png-format` (ADR 0001, inserted images). Everything else
+  reimplements the required math and behavior in the existing code. Do not pull in React, Rough.js,
+  perfect-freehand, `points-on-curve`, or Excalidraw packages.
+- **Preserve the annotation schema:** `VERSION = 9`, `READABLE_VERSION = 9`. A new field must be optional
+  and backward-compatible, so an older reader still opens the file; a new element *kind* (an enum variant)
+  is not compatible, and raises both numbers so the older build refuses the file at its version gate
+  instead of failing inside serde and losing the board to the backup path (ADR 0004).
 - **Keep raw input raw.** Store pointer samples and user-visible vertices; smooth, sample, and
   round at render time unless there is a proven reason to persist derived geometry.
 - **One undo step per user action.** A gesture, a fill, or a style change is one entry; internal

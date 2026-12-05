@@ -69,6 +69,7 @@ fn sample() -> Doc {
                 container: None,
             }],
             shapes: vec![Shape {
+                file: None,
                 kind: ShapeKind::Arrow,
                 color: "#3584e4".into(),
                 width: 3.0,
@@ -121,7 +122,7 @@ fn the_manifest_names_the_boards_and_the_record_holds_one() {
     doc.active = "eDP-1".into();
     store::save(&p, &doc).unwrap();
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-    assert_eq!(v["version"], 8);
+    assert_eq!(v["version"], 9);
     assert_eq!(v["active"], "eDP-1");
     assert_eq!(v["boards"], serde_json::json!(["eDP-1"]));
     assert!(
@@ -130,7 +131,7 @@ fn the_manifest_names_the_boards_and_the_record_holds_one() {
     );
 
     let record = board_record(&dir, "eDP-1");
-    assert_eq!(record["version"], 8);
+    assert_eq!(record["version"], 9);
     let board = &record["board"];
     assert_eq!(board["strokes"][0]["points"][0][0], 12.0);
     assert_eq!(board["texts"][0]["text"], "买牛奶"); // CJK survives the round trip
@@ -505,7 +506,7 @@ fn a_version_3_file_becomes_boards() {
 
     // Loading an old single file already splits it into one board record per board.
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-    assert_eq!(v["version"], 8);
+    assert_eq!(v["version"], 9);
     assert_eq!(v["boards"], serde_json::json!(["DP-2", "eDP-1"]));
     assert!(board_record(&dir, "eDP-1")["board"].is_object());
     assert!(board_record(&dir, "DP-2")["board"].is_object());
@@ -639,6 +640,7 @@ fn stepping_a_selection_steps_its_widths_and_text_sizes() {
             container: None,
         }],
         shapes: vec![Shape {
+            file: None,
             kind: ShapeKind::Rect,
             color: "#33d17a".into(),
             width: 6.0,
@@ -862,7 +864,7 @@ fn a_version_4_file_loads_and_a_link_survives_the_round_trip() {
     store::save(&p, &doc).unwrap();
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 9);
     assert_eq!(store::load(&p).boards["a"].texts[0].link, Some("b".into()));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -981,6 +983,7 @@ fn connector_attachments_survive_the_round_trip() {
     let mut doc = Doc::default();
     let mut board = Board::default();
     board.add_shape(Shape {
+        file: None,
         roundness: None,
         points: Vec::new(),
         kind: ShapeKind::Rect,
@@ -996,6 +999,7 @@ fn connector_attachments_survive_the_round_trip() {
     });
     let target = board.shapes[0].id;
     board.add_shape(Shape {
+        file: None,
         roundness: None,
         points: Vec::new(),
         kind: ShapeKind::Line,
@@ -1028,7 +1032,7 @@ fn connector_attachments_survive_the_round_trip() {
 }
 
 #[test]
-fn a_version_seven_file_loads_and_is_saved_back_as_eight() {
+fn a_version_seven_file_loads_and_is_saved_back_as_nine() {
     let dir = tmpdir("version-seven");
     let p = dir.join("annotations.json");
     std::fs::write(
@@ -1046,7 +1050,7 @@ fn a_version_seven_file_loads_and_is_saved_back_as_eight() {
 
     store::save(&p, &doc).unwrap();
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-    assert_eq!(v["version"], 8);
+    assert_eq!(v["version"], 9);
     let board = &board_record(&dir, "kept")["board"];
     assert!(
         board["strokes"][0].get("id").is_none(),
@@ -1084,4 +1088,85 @@ fn a_corrupt_backup_is_left_alone_when_the_main_file_is_missing() {
     assert_eq!(store::load(&p), Doc::default());
     assert!(!p.exists());
     assert!(bak.exists());
+}
+
+/// An image is a shape whose `file` names its asset. The field is optional, so a shape drawn by an
+/// older build writes exactly what it wrote before, and a board from before pictures existed loads
+/// without one.
+#[test]
+fn a_picture_round_trips_and_an_ordinary_shape_carries_no_file() {
+    let dir = tmpdir("image-schema");
+    let p = dir.join("annotations.json");
+    let mut doc = sample();
+    doc.active = "eDP-1".into();
+    store::save(&p, &doc).unwrap();
+    let board = &board_record(&dir, "eDP-1")["board"];
+    assert!(
+        board["shapes"][0].get("file").is_none(),
+        "an arrow that draws a stroke wrote a `file` field"
+    );
+
+    let name = "ab".repeat(32);
+    let Some(board) = doc.boards.get_mut("eDP-1") else {
+        return;
+    };
+    board.shapes.push(Shape {
+        kind: ShapeKind::Image,
+        color: "#000000".into(),
+        width: 0.0,
+        from: [10.0, 20.0],
+        to: [210.0, 140.0],
+        rotate: 0.0,
+        id: 0,
+        points: Vec::new(),
+        roundness: None,
+        attach: [None, None],
+        fill: None,
+        file: Some(name.clone()),
+        exact: false,
+    });
+    store::save(&p, &doc).unwrap();
+    let reloaded = store::load(&p);
+    let image = reloaded.boards["eDP-1"]
+        .shapes
+        .iter()
+        .find(|s| s.kind == ShapeKind::Image)
+        .expect("the picture survived the round trip");
+    assert_eq!(image.file.as_deref(), Some(name.as_str()));
+    assert_eq!(image.from, [10.0, 20.0]);
+    assert_eq!(image.to, [210.0, 140.0]);
+    let record = board_record(&dir, "eDP-1");
+    assert_eq!(record["version"], 9);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A board written by the build before pictures (version 8) is still readable, and it is not
+/// backed up: the version gate is a range, not an equality.
+#[test]
+fn a_version_eight_file_still_loads() {
+    let dir = tmpdir("version-eight");
+    let p = dir.join("annotations.json");
+    let mut doc = sample();
+    doc.active = "eDP-1".into();
+    store::save(&p, &doc).unwrap();
+    // Rewrite what the current build wrote as version 8, so the fixture is a real manifest and a
+    // real board record rather than a hand-guessed layout.
+    let mut files = vec![p.clone()];
+    if let Ok(entries) = std::fs::read_dir(dir.join("boards")) {
+        files.extend(entries.flatten().map(|entry| entry.path()));
+    }
+    for file in &files {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        value["version"] = serde_json::json!(8);
+        std::fs::write(file, serde_json::to_string(&value).unwrap()).unwrap();
+    }
+    let loaded = store::load(&p);
+    assert_eq!(loaded.boards["eDP-1"].shapes.len(), 1);
+    assert_eq!(loaded.boards["eDP-1"].shapes[0].file, None);
+    assert!(
+        !dir.join("annotations.json.bak").exists(),
+        "a readable version 8 file was treated as unusable"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

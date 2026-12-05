@@ -589,6 +589,7 @@ fn the_gap_between_the_elements_of_a_selection_is_inside_its_frame() {
 
 fn shape(kind: ShapeKind, from: [f32; 2], to: [f32; 2]) -> Shape {
     Shape {
+        file: None,
         roundness: None,
         points: Vec::new(),
         kind,
@@ -931,6 +932,7 @@ fn a_connector_follows_a_turned_shape_and_keeps_its_local_attachment() {
     board.add_shape(shape(ShapeKind::Rect, [0.0, 0.0], [100.0, 100.0]));
     let target = board.shapes[0].id;
     board.add_shape(Shape {
+        file: None,
         roundness: None,
         points: Vec::new(),
         kind: ShapeKind::Line,
@@ -1807,6 +1809,7 @@ fn the_selection_walk_visits_every_kind_in_document_order() {
         strokes: vec![line(10.0, 0.0, 5.0), line(20.0, 0.0, 5.0)],
         texts: vec![text(0.0, 0.0, "one")],
         shapes: vec![sgraffito::canvas::Shape {
+            file: None,
             kind: sgraffito::canvas::ShapeKind::Rect,
             color: "#e01b24".into(),
             width: 3.0,
@@ -1864,6 +1867,7 @@ fn the_walk_wraps_backwards_and_steps_from_a_marquee() {
         strokes: vec![line(10.0, 0.0, 5.0), line(20.0, 0.0, 5.0)],
         texts: vec![],
         shapes: vec![Shape {
+            file: None,
             kind: ShapeKind::Line,
             color: "#e01b24".into(),
             width: 3.0,
@@ -2249,6 +2253,7 @@ fn a_connector_snaps_to_a_shape_and_follows_both_endpoints() {
     assert_eq!(right.at, [1.0, 0.0]);
 
     let connector = Shape {
+        file: None,
         roundness: None,
         points: Vec::new(),
         kind: ShapeKind::Line,
@@ -2304,6 +2309,7 @@ fn a_shape_id_is_unique_and_connectors_are_remapped_on_a_copy() {
     board.add_shape(shape(ShapeKind::Rect, [0.0, 0.0], [100.0, 100.0]));
     let target = board.shapes[0].id;
     board.add_shape(Shape {
+        file: None,
         roundness: None,
         points: Vec::new(),
         kind: ShapeKind::Line,
@@ -2360,6 +2366,7 @@ fn a_moved_shape_snaps_to_a_free_connector_end() {
     board.add_shape(shape(ShapeKind::Rect, [0.0, 0.0], [100.0, 100.0]));
     let shape_id = board.shapes[0].id;
     board.add_shape(Shape {
+        file: None,
         roundness: None,
         points: Vec::new(),
         kind: ShapeKind::Line,
@@ -2505,6 +2512,51 @@ fn the_text_frame_moves_with_a_live_translation() {
         },
         "the measured frame stayed at the document origin"
     );
+}
+
+/// An image is a closed figure like a rectangle: its inside is the box, so the bucket and a press
+/// both read it there, and a connector binds to its edge rather than to its centre.
+#[test]
+fn an_image_is_hit_and_bound_as_its_box() {
+    let mut image = shape(ShapeKind::Image, [100.0, 100.0], [220.0, 180.0]);
+    image.file = Some("ab".repeat(32));
+    assert!(image.kind.is_closed());
+    assert!(
+        image.contains([110.0, 110.0]),
+        "a press in the corner missed"
+    );
+    assert!(
+        image.contains([215.0, 175.0]),
+        "a press near the far edge missed"
+    );
+    assert!(
+        !image.contains([300.0, 150.0]),
+        "a press outside the box hit"
+    );
+    // The outline is the box's four sides, closed, so a connector attaches to an edge.
+    let outline = image.outline();
+    assert_eq!(outline.len(), 5);
+    let at = image.nearest_boundary([160.0, 100.0]).expect("a boundary");
+    assert!(
+        (at[1] - 100.0).abs() < 0.01 && (100.0..=220.0).contains(&at[0]),
+        "the nearest boundary is not on the top edge: {at:?}"
+    );
+    let attachment = image.attachment_at(at);
+    let back = image.attachment_point(attachment);
+    assert!(
+        (back[0] - at[0]).abs() < 0.5 && (back[1] - at[1]).abs() < 0.5,
+        "the attachment did not come back to the edge: {at:?} -> {back:?}"
+    );
+    // And it is a shape like any other for the selection frame.
+    let board = Board {
+        strokes: vec![],
+        texts: vec![],
+        shapes: vec![image.clone()],
+        notes: vec![],
+    };
+    let frame = sgraffito::canvas::selection_frame(&board, &[ItemId::Shape(0)], None)
+        .expect("an image has a frame");
+    assert!(frame.contains(110.0, 110.0));
 }
 
 /// The bucket's hit test is the shape's inside, not its outline: a circle misses a corner of its
@@ -2727,6 +2779,7 @@ fn an_attached_connector_stays_on_the_outline_through_moves_scales_turns_and_cop
     board.add_shape(shape(ShapeKind::Circle, [0.0, 0.0], [100.0, 100.0]));
     let target = board.shapes[0].id;
     board.add_shape(Shape {
+        file: None,
         roundness: None,
         points: Vec::new(),
         kind: ShapeKind::Line,
@@ -2823,6 +2876,7 @@ fn a_reverse_snap_to_a_circle_puts_the_joint_on_the_rim() {
     board.add_shape(shape(ShapeKind::Circle, [0.0, 0.0], [100.0, 100.0]));
     let target = board.shapes[0].id;
     board.add_shape(Shape {
+        file: None,
         roundness: None,
         points: Vec::new(),
         kind: ShapeKind::Line,

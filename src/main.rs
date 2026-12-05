@@ -43,6 +43,8 @@ Usage:
   sgraffito board new [name]   create a board and show it
   sgraffito share on|off       one board for every screen, or one board per screen
   sgraffito ai                 open the AI mind-map panel in edit mode
+  sgraffito image <path> [--at X Y] [--board NAME]
+                               place a PNG on the board
 
 The AI panel turns a sentence into a Mermaid mind map on the board: bind `sgraffito ai`, or press
 `I` in edit mode to open it. It asks the OpenCode endpoint named by `OPENCODE_GO_API_KEY`,
@@ -70,9 +72,9 @@ fn main() -> ExitCode {
         Some("clear") => send_command("clear"),
         Some("ai") => send_command("ai"),
         Some("boards") => list_boards(),
-        // The rest of the line is the command: a board name keeps its spaces, and `board new` takes the
-        // rest of the line as the name it creates.
-        Some("board") | Some("share") => send_command(&args.join(" ")),
+        // The rest of the line is the command: a board name keeps its spaces, an image path keeps
+        // its spaces, and `board new` takes the rest of the line as the name it creates.
+        Some("board") | Some("share") | Some("image") => send_command(&args.join(" ")),
         Some(other) => {
             eprintln!("unknown subcommand '{other}'");
             print!("{USAGE}");

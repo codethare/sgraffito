@@ -84,3 +84,55 @@ fn opens_the_ai_panel() {
     assert_eq!(Command::parse("ai"), Ok(Command::Ai));
     assert_eq!(Command::parse("  ai  "), Ok(Command::Ai));
 }
+
+/// A picture is placed by path, and the path may hold spaces: flags start at the first ` --`, so the
+/// name is one argument rather than the first word of several.
+#[test]
+fn places_an_image_from_a_path() {
+    assert_eq!(
+        Command::parse("image /tmp/a.png"),
+        Ok(Command::Image {
+            path: "/tmp/a.png".into(),
+            at: None,
+            board: None,
+        })
+    );
+    assert_eq!(
+        Command::parse("  image /tmp/my shot.png --at 10 -20.5 --board ideas"),
+        Ok(Command::Image {
+            path: "/tmp/my shot.png".into(),
+            at: Some([10.0, -20.5]),
+            board: Some("ideas".into()),
+        })
+    );
+    assert!(Command::parse("image").is_err(), "a path is required");
+    assert!(Command::parse("image  ").is_err());
+    assert!(
+        Command::parse("image /tmp/a.png --at 10").is_err(),
+        "--at needs two numbers"
+    );
+    assert!(Command::parse("image /tmp/a.png --board").is_err());
+    assert!(Command::parse("image /tmp/a.png --nope").is_err());
+}
+
+/// A file manager publishes a path, not a picture: the `text/uri-list` body is decoded to the file
+/// it names, and a link to another machine is not this machine's file.
+#[test]
+fn a_file_link_names_a_local_path() {
+    use sgraffito::app::uri_path;
+    assert_eq!(
+        uri_path("file:///tmp/my%20shot.png"),
+        Some(std::path::PathBuf::from("/tmp/my shot.png"))
+    );
+    assert_eq!(
+        uri_path("file://localhost/tmp/a.png"),
+        Some(std::path::PathBuf::from("/tmp/a.png"))
+    );
+    assert_eq!(
+        uri_path("# copied\nfile:///tmp/a.png"),
+        Some(std::path::PathBuf::from("/tmp/a.png"))
+    );
+    assert_eq!(uri_path("file://otherhost/tmp/a.png"), None);
+    assert_eq!(uri_path("https://example.com/a.png"), None);
+    assert_eq!(uri_path(""), None);
+}

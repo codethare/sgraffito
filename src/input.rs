@@ -29,8 +29,8 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
 };
 
 use crate::app::{
-    App, BTN_LEFT, BTN_MIDDLE, Mode, PastedText, Tool, ToolbarAction, log, read_selection,
-    text_mime,
+    App, BTN_LEFT, BTN_MIDDLE, Mode, PasteKind, Pasted, Tool, ToolbarAction, image_mime, log,
+    read_image, read_selection, text_mime, uri_mime, uri_path,
 };
 use crate::canvas::{
     Board, Caret, ERASER_THRESHOLD, Palette, Rect, SELECT_HANDLE_HIT, ShapeKind, Stroke, Target,
@@ -1685,16 +1685,34 @@ impl App {
         }
     }
 
-    /// Ask the compositor for plain text. The bytes are read off the event loop: a thread reads
+    /// Ask the compositor for what it offers. The bytes are read off the event loop: a thread reads
     /// the pipe and rings the loop when it has them, so a slow clipboard owner cannot stall
-    /// drawing or the control socket. `canvas` says where a successful read belongs.
+    /// drawing or the control socket. With no editor open a picture is the likelier payload — a
+    /// screenshot's own bytes, or the path of a file copied in a file manager — and text is the
+    /// fallback; in a text box only text is asked for.
     fn request_clipboard(&mut self, canvas: bool) -> bool {
         let Some(offer) = self.selection.clone() else {
             log("nothing to paste: the compositor has no selection");
             return false;
         };
-        let Some(mime) = offer.with_mime_types(text_mime) else {
-            log("nothing to paste: the selection offers no plain text");
+        let mut picked = None;
+        if canvas {
+            if let Some(mime) = offer.with_mime_types(image_mime) {
+                picked = Some((mime, PasteKind::Image));
+            } else if let Some(mime) = offer.with_mime_types(uri_mime) {
+                picked = Some((mime, PasteKind::Uri));
+            }
+        }
+        if picked.is_none() {
+            match offer.with_mime_types(text_mime) {
+                Some(mime) => picked = Some((mime, PasteKind::Text)),
+                None => {
+                    log("nothing to paste: the selection offers nothing this app reads");
+                    return false;
+                }
+            }
+        }
+        let Some((mime, read)) = picked else {
             return false;
         };
         match offer.receive(mime) {
@@ -1702,11 +1720,11 @@ impl App {
                 let sender = self.paste_tx.clone();
                 let ping = self.ping.clone();
                 thread::spawn(move || {
-                    let text = read_selection(pipe);
-                    let pasted = if canvas {
-                        PastedText::Canvas(text)
-                    } else {
-                        PastedText::Edit(text)
+                    let pasted = match read {
+                        PasteKind::Image => Pasted::Image(read_image(pipe)),
+                        PasteKind::Uri => Pasted::Uri(read_selection(pipe)),
+                        PasteKind::Text if canvas => Pasted::Canvas(read_selection(pipe)),
+                        PasteKind::Text => Pasted::Edit(read_selection(pipe)),
                     };
                     if sender.send(pasted).is_ok() {
                         ping.ping();
@@ -1726,17 +1744,32 @@ impl App {
     pub(crate) fn take_pasted(&mut self) {
         while let Ok(pasted) = self.pasted.try_recv() {
             match pasted {
-                PastedText::Edit(text) if self.edit_target_mut().is_some() => {
+                Pasted::Edit(text) if self.edit_target_mut().is_some() => {
                     if !text.is_empty() {
                         self.edit_buffer(|buffer| buffer.insert(&text));
                     }
                 }
-                PastedText::Edit(text) | PastedText::Canvas(text) => {
+                Pasted::Edit(text) | Pasted::Canvas(text) => {
                     if !text.is_empty() {
                         self.paste_text(text);
                     }
                 }
+                Pasted::Image(bytes) => self.paste_image(bytes),
+                Pasted::Uri(list) => match uri_path(&list) {
+                    Some(path) => match std::fs::read(&path) {
+                        Ok(bytes) => self.paste_image(bytes),
+                        Err(e) => log(&format!("failed to read {}: {e}", path.display())),
+                    },
+                    None => log("nothing to paste: the link names no local file"),
+                },
             }
+        }
+    }
+
+    /// Put the bytes a paste delivered on the board, or say why they could not be.
+    fn paste_image(&mut self, bytes: Vec<u8>) {
+        if let Err(e) = self.insert_image(bytes, None, None, None) {
+            log(&format!("nothing pasted: {e}"));
         }
     }
 
