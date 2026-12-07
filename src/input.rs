@@ -38,8 +38,8 @@ use crate::canvas::{
 };
 use crate::render::{
     action_card_ai_bounds, action_card_bounds, action_card_duplicate_bounds,
-    action_card_edit_bounds, action_card_move_bounds, closes_panel_on_pick, panel_stays_open,
-    press_dismisses_panel,
+    action_card_edit_bounds, action_card_move_bounds, action_card_space_bounds,
+    closes_panel_on_pick, panel_stays_open, press_dismisses_panel,
 };
 
 /// The input method's own log, off unless `SGRAFFITO_IM_TRACE` is set: a commit that does not appear is a
@@ -218,6 +218,13 @@ pub fn zoom_factor(vertical: AxisScroll, horizontal: AxisScroll) -> f32 {
 /// focused: one key should not mean "one character" and "everything selected" depending on the tool.
 pub fn deletes_selection(keysym: Keysym) -> bool {
     matches!(keysym, Keysym::Delete | Keysym::KP_Delete)
+}
+
+/// Whether this key spaces the selection. `S` for the gap it leaves; the axis is `Shift` on the same
+/// key rather than a second one, because a second key would have to remember which way the last
+/// press went.
+pub fn spaces_selection(keysym: Keysym) -> bool {
+    matches!(keysym, Keysym::s | Keysym::S)
 }
 
 /// The board list's own keys while it is open. It is a menu, so its letters act on the boards
@@ -654,6 +661,10 @@ impl KeyboardHandler for App {
             // The only key that removes content. It acts on the selection, so with nothing selected
             // it does nothing.
             self.delete_selection();
+        } else if spaces_selection(event.keysym) && !self.ctrl && !self.alt {
+            // Equal gaps between the closed shapes the selection holds; the lines bound to them are
+            // re-terminated, and one that would run through a shape is bent around it.
+            self.space_selection(self.keyboard_focus);
         } else if let Some(action) = panel_action_for_keysym(event.keysym, self.shift) {
             // A key acts on the output the compositor gave the keyboard to, the same output the canvas
             // keys move and the rail's clicks land on. Panel keys are tested before the tool keys
@@ -1329,6 +1340,8 @@ impl App {
                 self.duplicate_on(*key);
             } else if action_card_move_bounds(size).contains(x, y) {
                 self.open_target(Some(*key), Target::Move);
+            } else if action_card_space_bounds(size).contains(x, y) {
+                self.space_selection(Some(*key));
             } else if action_card_ai_bounds(size).contains(x, y) {
                 self.open_ai_selection(Some(*key));
             }

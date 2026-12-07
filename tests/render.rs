@@ -5,8 +5,9 @@ use sgraffito::canvas::{
 };
 use sgraffito::render::{
     DAMAGE_SLACK, DamageRegion, FrameCache, Renderer, Screen, action_card_bounds,
-    action_card_duplicate_bounds, action_card_edit_bounds, action_card_move_bounds, buffer_format,
-    cards_bounds, rail_column, sketched_shape, toolbar_bounds, transient_bounds, transient_damage,
+    action_card_duplicate_bounds, action_card_edit_bounds, action_card_move_bounds,
+    action_card_space_bounds, buffer_format, cards_bounds, rail_column, sketched_shape,
+    toolbar_bounds, transient_bounds, transient_damage,
 };
 use sgraffito::sketch::{self, SKETCH_SLACK, Seg};
 use wayland_client::protocol::wl_shm::Format;
@@ -401,6 +402,7 @@ fn toolbar(tool: Tool, color: &'static str, size: f32, hover: Option<ToolbarActi
         can_undo: false,
         can_redo: false,
         can_duplicate: false,
+        can_space: false,
         roundness: false,
         open: None,
         fill: None,
@@ -2539,6 +2541,7 @@ fn a_row_of_the_panel_can_be_clicked_with_the_pointer_on_the_block_that_opened_i
         can_undo: false,
         can_redo: false,
         can_duplicate: false,
+        can_space: false,
         roundness: false,
         open: None,
         fill: None,
@@ -4254,6 +4257,7 @@ fn a_link_draws_an_underline_and_the_action_card_is_bottom_centred() {
         let card = action_card_bounds(size);
         let edit = action_card_edit_bounds(size);
         let duplicate = action_card_duplicate_bounds(size);
+        let space = action_card_space_bounds(size);
         let move_ = action_card_move_bounds(size);
         assert!((card.x + card.w / 2.0 - size.0 / 2.0).abs() < 1.0);
         assert!(card.y > size.1 / 2.0);
@@ -4263,8 +4267,18 @@ fn a_link_draws_an_underline_and_the_action_card_is_bottom_centred() {
             duplicate.x + duplicate.w / 2.0,
             duplicate.y + duplicate.h / 2.0
         ));
+        assert!(card.contains(space.x + space.w / 2.0, space.y + space.h / 2.0));
         assert!(card.contains(move_.x + move_.w / 2.0, move_.y + move_.h / 2.0));
-        assert!(edit.x < duplicate.x && duplicate.x < move_.x);
+        assert!(
+            edit.x < duplicate.x && duplicate.x < space.x && space.x < move_.x,
+            "the card's controls are out of order or overlap"
+        );
+        for (left, right) in [(edit, duplicate), (duplicate, space), (space, move_)] {
+            assert!(
+                (right.x - (left.x + left.w) - 4.0).abs() < 0.01,
+                "the controls are not a rail's gap apart"
+            );
+        }
     }
 }
 
@@ -4980,6 +4994,7 @@ fn ai_toolbar() -> Toolbar {
         can_undo: false,
         can_redo: false,
         can_duplicate: false,
+        can_space: false,
         roundness: true,
         open: None,
         fill: None,

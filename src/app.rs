@@ -1191,6 +1191,14 @@ impl App {
                             .as_ref()
                             .is_some_and(|selection| !selection.items.is_empty())
                     }),
+                    can_space: self.outputs.get(&key).is_some_and(|out| {
+                        out.overlay.selection.as_ref().is_some_and(|selection| {
+                            self.doc
+                                .boards
+                                .get(&out.board)
+                                .is_some_and(|ann| ann.has_two_closed(&selection.items))
+                        })
+                    }),
                     roundness: self.roundness,
                     fill: self.fill_idx,
                     open: open_palette,
@@ -1864,6 +1872,36 @@ impl App {
         }
         self.refresh_all_bound_labels(key);
         log("duplicated selection");
+    }
+
+    /// Space the selection on one output: equal gaps between the closed shapes and notes it holds,
+    /// with the connectors bound to them re-terminated and a crossing line bent around the shape in
+    /// its way. `S` and the card's `space` control both land here.
+    ///
+    /// Fewer than two closed shapes or notes, or a selection already spaced, changes nothing and
+    /// records no undo step, so a key pressed twice is one change. `Shift` spaces vertically whatever
+    /// the selection's own spread says.
+    pub(crate) fn space_selection(&mut self, acting: Option<u32>) -> bool {
+        let Some(key) = acting.or(self.keyboard_focus) else {
+            return false;
+        };
+        let Some((board_name, items)) = self.held(key) else {
+            return false;
+        };
+        let before = self.doc.clone();
+        let Some(damage) = self
+            .doc
+            .boards
+            .get_mut(&board_name)
+            .and_then(|ann| ann.space_even(&items, self.shift, crate::canvas::SPACE_GAP))
+        else {
+            return false;
+        };
+        self.undo.record(before, &self.doc);
+        self.doc_changed_at(key, damage);
+        self.refresh_all_bound_labels(key);
+        log("spaced the selection");
+        true
     }
 
     /// Put a picture on a board: import its bytes into the asset store, place the shape, select it,

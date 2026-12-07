@@ -2364,7 +2364,21 @@ impl Renderer {
                 .toolbar
                 .as_ref()
                 .is_some_and(|toolbar| toolbar.can_duplicate);
-            self.draw_action_card(&mut pixmap, (w, h), scale, can_edit, editing, can_duplicate);
+            let can_space = overlay
+                .toolbar
+                .as_ref()
+                .is_some_and(|toolbar| toolbar.can_space);
+            self.draw_action_card(
+                &mut pixmap,
+                (w, h),
+                scale,
+                CardState {
+                    can_edit,
+                    editing,
+                    can_duplicate,
+                    can_space,
+                },
+            );
         }
         if let Some(at) = overlay.eraser {
             // The marker is what the pointer aims with, so its size is a screen length even though
@@ -4048,10 +4062,14 @@ impl Renderer {
         pixmap: &mut PixmapMut,
         surface: (f32, f32),
         scale: f32,
-        can_edit: bool,
-        editing: bool,
-        can_duplicate: bool,
+        state: CardState,
     ) {
+        let CardState {
+            can_edit,
+            editing,
+            can_duplicate,
+            can_space,
+        } = state;
         let layout = action_card_layout(surface);
         let card = Rect {
             x: layout.card.x * scale,
@@ -4070,6 +4088,7 @@ impl Renderer {
         for (rect, label, enabled, active) in [
             (layout.edit, "edit", can_edit, editing),
             (layout.duplicate, "duplicate", can_duplicate, false),
+            (layout.space, "space", can_space, false),
             (layout.move_, "move to board", true, false),
             (layout.ai, "ai", true, false),
         ] {
@@ -5606,6 +5625,7 @@ fn same_layout(a: &Toolbar, b: &Toolbar) -> bool {
         && a.boards_open == b.boards_open
         && a.size_open == b.size_open
         && a.can_duplicate == b.can_duplicate
+        && a.can_space == b.can_space
         && a.roundness == b.roundness
         && a.target == b.target
         && a.rename == b.rename
@@ -6287,8 +6307,20 @@ pub fn toolbar_bounds_at(
 /// Widths of the controls inside the selection action card, in logical pixels.
 const ACTION_EDIT_W: f32 = 58.0;
 const ACTION_DUPLICATE_W: f32 = 92.0;
+/// The selection card's `space` control: five letters, between `duplicate` and `move to board`.
+const ACTION_SPACE_W: f32 = 52.0;
 /// The selection card's `ai` control: two letters, so a short plate.
 const ACTION_AI_W: f32 = 46.0;
+
+/// What the selection action card shows: which of its controls act on this selection, and whether the
+/// linear editor is already open.
+#[derive(Clone, Copy)]
+struct CardState {
+    can_edit: bool,
+    editing: bool,
+    can_duplicate: bool,
+    can_space: bool,
+}
 
 /// One card at the bottom centre of the canvas, present only while a selection is held.
 #[derive(Clone, Copy)]
@@ -6296,16 +6328,23 @@ struct ActionCardLayout {
     card: Rect,
     edit: Rect,
     duplicate: Rect,
+    space: Rect,
     move_: Rect,
     ai: Rect,
 }
 
 fn action_card_layout(size: (f32, f32)) -> ActionCardLayout {
-    let total =
-        ACTION_EDIT_W + ACTION_DUPLICATE_W + MOVE_BUTTON_W + ACTION_AI_W + 3.0 * TOOLBAR_GAP;
+    let total = ACTION_EDIT_W
+        + ACTION_DUPLICATE_W
+        + ACTION_SPACE_W
+        + MOVE_BUTTON_W
+        + ACTION_AI_W
+        + 4.0 * TOOLBAR_GAP;
     let x = ((size.0 - total) / 2.0).max(TOOLBAR_MARGIN);
     let y = (size.1 - TOOLBAR_MARGIN - MOVE_BUTTON_H).max(0.0);
     let duplicate_x = x + ACTION_EDIT_W + TOOLBAR_GAP;
+    let space_x = duplicate_x + ACTION_DUPLICATE_W + TOOLBAR_GAP;
+    let move_x = space_x + ACTION_SPACE_W + TOOLBAR_GAP;
     ActionCardLayout {
         card: Rect {
             x,
@@ -6325,14 +6364,20 @@ fn action_card_layout(size: (f32, f32)) -> ActionCardLayout {
             w: ACTION_DUPLICATE_W,
             h: MOVE_BUTTON_H,
         },
+        space: Rect {
+            x: space_x,
+            y,
+            w: ACTION_SPACE_W,
+            h: MOVE_BUTTON_H,
+        },
         move_: Rect {
-            x: duplicate_x + ACTION_DUPLICATE_W + TOOLBAR_GAP,
+            x: move_x,
             y,
             w: MOVE_BUTTON_W,
             h: MOVE_BUTTON_H,
         },
         ai: Rect {
-            x: duplicate_x + ACTION_DUPLICATE_W + TOOLBAR_GAP * 2.0 + MOVE_BUTTON_W,
+            x: move_x + MOVE_BUTTON_W + TOOLBAR_GAP,
             y,
             w: ACTION_AI_W,
             h: MOVE_BUTTON_H,
@@ -6353,6 +6398,12 @@ pub fn action_card_edit_bounds(size: (f32, f32)) -> Rect {
 /// The `duplicate` control of the selection action card, in logical pixels.
 pub fn action_card_duplicate_bounds(size: (f32, f32)) -> Rect {
     action_card_layout(size).duplicate
+}
+
+/// The `space` control of the selection action card, in logical pixels: equal gaps between the
+/// closed shapes the selection holds.
+pub fn action_card_space_bounds(size: (f32, f32)) -> Rect {
+    action_card_layout(size).space
 }
 
 /// The `move to board` control of the selection action card, in logical pixels.
@@ -9334,6 +9385,7 @@ mod tests {
             can_undo: false,
             can_redo: false,
             can_duplicate: false,
+            can_space: false,
             roundness: false,
             open: None,
             fill: None,
@@ -9639,6 +9691,7 @@ mod tests {
                 can_undo: false,
                 can_redo: false,
                 can_duplicate: false,
+                can_space: false,
                 roundness: false,
                 open: None,
                 fill: None,
@@ -10001,6 +10054,7 @@ mod tests {
             can_undo: false,
             can_redo: false,
             can_duplicate: false,
+            can_space: false,
             roundness: false,
             open: None,
             fill: None,

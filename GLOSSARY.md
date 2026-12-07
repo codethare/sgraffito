@@ -24,3 +24,33 @@ _Avoid_: picture, bitmap, photo element
 The pixels of one picture, named by a hash of its bytes, so a board can hold an **Image** without holding
 the pixels and two **Images** of the same picture agree on one name.
 _Avoid_: file, blob, texture, image data
+
+**Doc**:
+Every **Board** the document holds, and the name of the one that is active.
+
+**Selection**:
+The elements the select tool holds on one board — what a drag, a resize, `duplicate` or `space` acts on. A
+selection can mix every kind of element.
+_Avoid_: group (a selection is not grouping; picking a container does not pick what is inside it)
+
+**Closed Shape**:
+A **Shape** with an inside — a circle, rectangle, diamond or **Image** — whose outline a line's end can
+name.
+_Avoid_: box, container, node, frame
+
+**Linear Element**:
+A **Shape** drawn as a polyline — a line or an arrow — with its two ends in the shape and any bends held
+between them.
+
+**Bound Line**:
+A **Linear Element** whose end names a **Closed Shape**: that end stays on the shape's outline while the
+shape moves.
+_Avoid_: connector, edge, link
+
+**Note**:
+A sticky note — a coloured square holding text. It has an inside, but it is not a **Shape** and no line's
+end can name it.
+
+**Gap**:
+The space `space` leaves between adjacent **Closed Shapes** of a **Selection**.
+_Avoid_: margin, padding, inset

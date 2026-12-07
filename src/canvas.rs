@@ -19,6 +19,11 @@ pub const SELECT_HANDLE_HIT: f32 = 11.0;
 /// How far above the frame's top edge the rotation handle sits, in logical pixels.
 pub const SELECT_ROTATE_GAP: f32 = 18.0;
 
+/// The space `space` leaves between the closed shapes it lays out, in logical pixels. A constant
+/// rather than a setting: the interface has no room for a number field, and `[`/`]` already mean the
+/// active tool's size.
+pub const SPACE_GAP: f32 = 32.0;
+
 /// Drawn diameter of the small midpoint handle a linear element shows on every segment.
 pub const LINEAR_MIDPOINT: f32 = 5.0;
 /// Radius a midpoint handle is grabbed within, in logical pixels.
@@ -925,6 +930,225 @@ impl Board {
             }
         }
         changed
+    }
+
+    /// Whether `items` holds at least two elements `space` could lay out: closed shapes and notes. A
+    /// line, a text box or a stroke has no inside to leave a gap beside.
+    pub fn has_two_closed(&self, items: &[ItemId]) -> bool {
+        items
+            .iter()
+            .filter(|id| is_closed_item(self, **id))
+            .take(2)
+            .count()
+            == 2
+    }
+
+    /// Lay the closed shapes and notes of `items` out along one axis with `gap` between neighbours,
+    /// and let the connectors bound to them follow.
+    ///
+    /// An end that names a moved shape is put back on its outline by [`Board::sync_connectors`], so a
+    /// line keeps meeting the shapes it connects. A line that would then run through one of the
+    /// shapes gains one bend and a rounded style, so the renderer draws an arc around the shape
+    /// instead of a straight line through it; a line with room keeps its two ends and nothing else is
+    /// written.
+    ///
+    /// The axis follows the selection's own spread — a box wider than it is tall spaces horizontally
+    /// — unless `force_vertical` says otherwise. The run is centred where the selection was, so the
+    /// same selection spaced twice is spaced once. Returns the box that changed, or `None` when
+    /// nothing moved, which is what keeps a key that changes nothing out of the undo history.
+    pub fn space_even(&mut self, items: &[ItemId], force_vertical: bool, gap: f32) -> Option<Rect> {
+        let mut parts: Vec<(usize, ItemId, Rect, f32)> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(order, id)| {
+                is_closed_item(self, *id)
+                    .then(|| item_bounds(self, *id))
+                    .flatten()
+                    .map(|box_| (order, *id, box_, 0.0))
+            })
+            .collect();
+        if parts.len() < 2 {
+            return None;
+        }
+        let union = parts
+            .iter()
+            .fold(parts[0].2, |acc, (_, _, box_, _)| acc.union(*box_));
+        let vertical = force_vertical || union.h > union.w;
+        // Ordered by the centre on the axis being spaced, and by the order the selection listed them
+        // when two centres agree, so the result never depends on the pointer's path.
+        parts.sort_by(|(a_order, _, a, _), (b_order, _, b, _)| {
+            let (a, b) = (a.centre(), b.centre());
+            let (a, b) = if vertical { (a[1], b[1]) } else { (a[0], b[0]) };
+            a.total_cmp(&b).then_with(|| a_order.cmp(b_order))
+        });
+        // Walk the axis from the first box, then slide the run back so its centre is where the
+        // selection's centre was.
+        let start = if vertical { union.y } else { union.x };
+        let mut cursor = start;
+        for part in &mut parts {
+            let (pos, size) = if vertical {
+                (part.2.y, part.2.h)
+            } else {
+                (part.2.x, part.2.w)
+            };
+            part.3 = cursor - pos;
+            cursor += size + gap;
+        }
+        let centre_before = if vertical {
+            union.centre()[1]
+        } else {
+            union.centre()[0]
+        };
+        let slide = centre_before - (start + cursor - gap) / 2.0;
+        let mut moved: Vec<ItemId> = Vec::new();
+        let mut moved_ids: Vec<u64> = Vec::new();
+        let mut offsets: BTreeMap<u64, [f32; 2]> = BTreeMap::new();
+        let mut damage: Option<Rect> = None;
+        for (_, id, before, along) in &parts {
+            let along = along + slide;
+            let offset = if vertical { [0.0, along] } else { [along, 0.0] };
+            if offset[0].abs() < 0.01 && offset[1].abs() < 0.01 {
+                continue;
+            }
+            let id = *id;
+            match id {
+                ItemId::Shape(index) => {
+                    if let Some(shape) = self.shapes.get_mut(index) {
+                        shape.from[0] += offset[0];
+                        shape.from[1] += offset[1];
+                        shape.to[0] += offset[0];
+                        shape.to[1] += offset[1];
+                        if shape.id != 0 {
+                            moved_ids.push(shape.id);
+                            offsets.insert(shape.id, offset);
+                        }
+                    }
+                }
+                ItemId::Note(index) => {
+                    if let Some(note) = self.notes.get_mut(index) {
+                        note.x += offset[0];
+                        note.y += offset[1];
+                    }
+                }
+                _ => {}
+            }
+            if let Some(after) = item_bounds(self, id) {
+                let box_ = before.union(after);
+                damage = Some(damage.map_or(box_, |acc| acc.union(box_)));
+            }
+            moved.push(id);
+        }
+        if moved.is_empty() {
+            return None;
+        }
+        // One end of a connector on a moved shape: the whole connector takes that offset — a
+        // translation keeps its length and its direction — and the bound end is then put back on the
+        // outline. With both ends bound, each end is put back on its own shape and the bends between
+        // them stay where the user put them.
+        for shape in &mut self.shapes {
+            if shape.kind.is_closed() {
+                continue;
+            }
+            let bound: Vec<u64> = shape.attach.iter().flatten().map(|a| a.shape).collect();
+            if bound.len() != 1 {
+                continue;
+            }
+            let Some(offset) = offsets.get(&bound[0]).copied() else {
+                continue;
+            };
+            shape.from[0] += offset[0];
+            shape.from[1] += offset[1];
+            shape.to[0] += offset[0];
+            shape.to[1] += offset[1];
+            for point in &mut shape.points {
+                point[0] += offset[0];
+                point[1] += offset[1];
+            }
+        }
+        for stroke in &mut self.strokes {
+            let bound: Vec<u64> = stroke.attach.iter().flatten().map(|a| a.shape).collect();
+            if bound.len() != 1 {
+                continue;
+            }
+            let Some(offset) = offsets.get(&bound[0]).copied() else {
+                continue;
+            };
+            for point in &mut stroke.points {
+                point[0] += offset[0];
+                point[1] += offset[1];
+            }
+        }
+        if let Some(changed) = self.sync_connectors() {
+            damage = Some(damage.map_or(changed, |acc| acc.union(changed)));
+        }
+        // A line that now runs through one of the shapes it connects gains one bend, so the rounded
+        // path the renderer already draws turns around the shape instead of through it. Only a
+        // crossing line pays: a line with room stays exactly two vertices.
+        let placed: Vec<(ItemId, Rect)> = parts
+            .iter()
+            .filter_map(|(_, id, _, _)| item_bounds(self, *id).map(|box_| (*id, box_)))
+            .collect();
+        let mut bends: Vec<(usize, [f32; 2])> = Vec::new();
+        for (index, shape) in self.shapes.iter().enumerate() {
+            if !matches!(shape.kind, ShapeKind::Line | ShapeKind::Arrow)
+                || shape.linear_vertex_count() != 2
+            {
+                continue;
+            }
+            let bound: Vec<u64> = shape.attach.iter().flatten().map(|a| a.shape).collect();
+            if !bound.iter().any(|id| moved_ids.contains(id)) {
+                continue;
+            }
+            let blocked = placed.iter().find_map(|(item, box_)| {
+                // The shapes the line starts and ends on cannot be avoided: its ends sit on their
+                // edges, so a segment that only touches one is not in the way.
+                let own = matches!(item, ItemId::Shape(at)
+                    if self.shapes.get(*at).is_some_and(|target| bound.contains(&target.id)));
+                (!own && segment_crosses(shape.from, shape.to, *box_)).then_some(*box_)
+            });
+            let Some(blocked) = blocked else {
+                continue;
+            };
+            let (from, to) = (shape.from, shape.to);
+            let d = [to[0] - from[0], to[1] - from[1]];
+            let len = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            if len < 1.0 {
+                continue;
+            }
+            let perp = [-d[1] / len, d[0] / len];
+            let mid = [(from[0] + to[0]) / 2.0, (from[1] + to[1]) / 2.0];
+            let reach = (len * 0.12).min(40.0);
+            let centre = blocked.centre();
+            let plus = [mid[0] + perp[0] * reach, mid[1] + perp[1] * reach];
+            let minus = [mid[0] - perp[0] * reach, mid[1] - perp[1] * reach];
+            let d_plus = (plus[0] - centre[0]).powi(2) + (plus[1] - centre[1]).powi(2);
+            let d_minus = (minus[0] - centre[0]).powi(2) + (minus[1] - centre[1]).powi(2);
+            let side = if (d_plus - d_minus).abs() < 1.0 {
+                // Both sides are the same distance away: the shape's own id decides, so the same
+                // file bows the same way on every press.
+                if shape.id % 2 == 0 { 1.0 } else { -1.0 }
+            } else if d_plus > d_minus {
+                1.0
+            } else {
+                -1.0
+            };
+            bends.push((
+                index,
+                [
+                    mid[0] + perp[0] * reach * side,
+                    mid[1] + perp[1] * reach * side,
+                ],
+            ));
+        }
+        for (index, vertex) in bends {
+            if let Some(shape) = self.shapes.get_mut(index) {
+                shape.points = vec![vertex];
+                shape.roundness = Some(2);
+                let box_ = shape.bounds();
+                damage = Some(damage.map_or(box_, |acc| acc.union(box_)));
+            }
+        }
+        damage
     }
 
     /// The live copies of every attached connector for a drag of `items` by `transform`. The
@@ -3496,6 +3720,57 @@ pub fn item_bounds(ann: &Board, id: ItemId) -> Option<Rect> {
     item_bounds_with(ann, id, &[])
 }
 
+/// Whether an element has an inside — the things `space` leaves a gap between. A note counts even
+/// though it is not a [`Shape`]; a line, a text box and a stroke do not.
+fn is_closed_item(ann: &Board, id: ItemId) -> bool {
+    match id {
+        ItemId::Shape(index) => ann
+            .shapes
+            .get(index)
+            .is_some_and(|shape| shape.kind.is_closed()),
+        ItemId::Note(index) => ann.notes.get(index).is_some(),
+        _ => false,
+    }
+}
+
+/// Whether a segment passes through the inside of a box. The ends of a bound line sit on their
+/// shapes' outlines, so a segment that only meets an edge — the shapes it is bound to, typically —
+/// is not in the way; the box is shrunk by a pixel so a tangent does not count either.
+fn segment_crosses(a: [f32; 2], b: [f32; 2], box_: Rect) -> bool {
+    let box_ = box_.grown(-1.0);
+    if box_.w <= 0.0 || box_.h <= 0.0 {
+        return false;
+    }
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let (mut near, mut far) = (0.0f32, 1.0f32);
+    for (p, q) in [
+        (-d[0], a[0] - box_.x),
+        (d[0], box_.x + box_.w - a[0]),
+        (-d[1], a[1] - box_.y),
+        (d[1], box_.y + box_.h - a[1]),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > far {
+                    return false;
+                }
+                near = near.max(t);
+            } else {
+                if t < near {
+                    return false;
+                }
+                far = far.min(t);
+            }
+        }
+    }
+    far > near
+}
+
 /// Measured boxes of some of a board's texts, by index. A text's real width is a font question, so
 /// only a caller with a renderer can say it; an index that is not here falls back to the damage
 /// estimate, which is deliberately wider than the words.
@@ -4196,6 +4471,9 @@ pub struct Toolbar {
     pub can_redo: bool,
     /// Whether this output holds a selection that `duplicate` can clone.
     pub can_duplicate: bool,
+    /// Whether the selection holds at least two closed shapes or notes, which is what `space` needs
+    /// to leave a gap between.
+    pub can_space: bool,
     /// Whether new lines and arrows are drawn with rounded corners, and the selected ones currently
     /// carry that style.
     pub roundness: bool,

@@ -425,6 +425,35 @@ fn the_canvas_keys_collide_with_no_existing_shortcut() {
 }
 
 #[test]
+fn s_spaces_the_selection_and_collides_with_nothing() {
+    use sgraffito::input::{spaces_selection, tool_for_keysym};
+    for keysym in [Keysym::s, Keysym::S] {
+        assert!(spaces_selection(keysym), "{keysym:?}");
+        assert_eq!(tool_for_keysym(keysym), None, "{keysym:?}");
+        assert_eq!(color_for_keysym(keysym), None, "{keysym:?}");
+        assert_eq!(size_step_for_keysym(keysym), None, "{keysym:?}");
+        assert_eq!(
+            sgraffito::input::panel_action_for_keysym(keysym, false),
+            None,
+            "{keysym:?}"
+        );
+        assert_eq!(
+            sgraffito::input::panel_action_for_keysym(keysym, true),
+            None,
+            "Shift+{keysym:?}"
+        );
+        assert!(!sgraffito::input::deletes_selection(keysym), "{keysym:?}");
+        assert_eq!(
+            sgraffito::input::nav_action(keysym, false),
+            None,
+            "{keysym:?}"
+        );
+    }
+    // Every other single letter that arms a tool or opens a panel stays where it is.
+    assert!(!spaces_selection(Keysym::d) && !spaces_selection(Keysym::v));
+}
+
+#[test]
 fn a_focused_text_box_keeps_its_own_keys() {
     use sgraffito::input::EditAction;
     // What the box's own map says the canvas keys are: the arrows are the caret's and `Enter` is a
