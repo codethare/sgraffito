@@ -422,6 +422,7 @@ cargo test                # pure logic unit tests: data model, hit testing, JSON
 cargo bench --bench render # release render measurements: sparse/dense drag, rail, hovered rail, text, scale, pan/zoom at 2K and 4K
 scripts/smoke.sh          # headless sway end to end: rendering, mode switching, the rail, IPC, clear, single instance, graceful exit
 scripts/smoke-delete-row.sh # headless sway + windhover: warp onto the boards panel's delete row, click it, and check the board leaves the document and the file
+scripts/smoke-image.sh   # headless sway: place a PNG, check the asset and the pixels, undo it, restart so it is swept, and check the placeholder
 ```
 
 `scripts/smoke-delete-row.sh` needs a windhover checkout — the sibling `../windhover`, or `WINDHOVER=/path` — and sway, grim and python3 like the smoke test. It reads the delete row's position from a screenshot, computes the hint label for a cell over it, and has windhover's hint mode warp there and click: the pointer path is a separate client's real warp and button, not the test injector's hardcoded coordinate.
