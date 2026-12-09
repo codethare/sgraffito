@@ -7,15 +7,15 @@ license = "MIT"
 repository = "https://github.com/codethare/sgraffito"
 
 [dependencies]
-anyhow = "1.0.104"
-calloop = { version = "0.14.4", features = ["signals"] }
-calloop-wayland-source = "0.4.1"
+anyhow = "1.0.105"
+calloop = { version = "0.14.5", features = ["signals"] }
+calloop-wayland-source = "0.4.2"
 cosmic-text = "0.19.0"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 smithay-client-toolkit = "0.21.1"
 tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd", "png-format"] }
-toml = "1.1"
+toml = "1.2.3"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "unstable", "staging"] }
 wayland-protocols-wlr = "0.3.12"
