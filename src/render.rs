@@ -9,7 +9,8 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 use cosmic_text::{
-    Attrs, Buffer, Color, Cursor, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
+    Attrs, Buffer, Color, Cursor, Family, FontSystem, Metrics, Shaping, Style as FontStyle,
+    SwashCache, Weight, Wrap,
 };
 use tiny_skia::{
     Color as SkColor, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint,
@@ -27,6 +28,7 @@ use crate::canvas::{
 };
 use crate::config;
 use crate::config::{CardPosition, ToolbarPosition};
+use crate::markdown;
 use crate::sketch::{self, Seg};
 /// Radius of the eraser marker circle, in logical pixels.
 const ERASER_MARKER_RADIUS: f32 = 8.0;
@@ -2420,7 +2422,9 @@ impl Renderer {
             scale: 1.0,
             view: View::default(),
         };
-        let bounds = self.prepare_text(text, &item, screen, wrap).paint_bounds;
+        let bounds = self
+            .prepare_text(text, &item, screen, wrap, Markup::Raw)
+            .paint_bounds;
         (bounds.w, bounds.h)
     }
 
@@ -2477,7 +2481,7 @@ impl Renderer {
             scale,
             view: View::default(),
         };
-        Some(self.prepare_text(text, &item, screen, Some(wrap)))
+        Some(self.prepare_text(text, &item, screen, Some(wrap), Markup::Raw))
     }
 
     fn store_ai_layout(
@@ -3032,7 +3036,7 @@ impl Renderer {
             }
             let size = screen.len(item.size);
             if !text.matches(index, &item.text, size, wrap) {
-                let layout = self.prepare_text(&item.text, item, screen, wrap);
+                let layout = self.prepare_text(&item.text, item, screen, wrap, Markup::Rendered);
                 text.insert(index, &item.text, size, wrap, layout);
             }
             if let Some(layout) = text.get_mut(index) {
@@ -4781,6 +4785,7 @@ impl Renderer {
         item: &TextItem,
         screen: Screen,
         wrap: Option<f32>,
+        markup: Markup,
     ) -> PreparedText {
         let size = screen.len(item.size);
         let mut buffer = Buffer::new_empty(Metrics::new(size, size * LINE_HEIGHT_SCALE));
@@ -4794,7 +4799,19 @@ impl Renderer {
             None => buffer.set_size(None, None),
         }
         let attrs = text_attrs();
-        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        match markup {
+            Markup::Raw => buffer.set_text(text, &attrs, Shaping::Advanced, None),
+            // The markers are gone from the layout, so the words land where the reader sees them and
+            // a heading's line is as tall as its own size asks for.
+            Markup::Rendered => buffer.set_rich_text(
+                markdown::runs(text)
+                    .iter()
+                    .map(|run| (run.text.as_ref(), markup_attrs(run.style, size))),
+                &attrs,
+                Shaping::Advanced,
+                None,
+            ),
+        }
         buffer.shape_until_scroll(&mut self.font_system, false);
 
         let mut line_w = 0.0;
@@ -4852,14 +4869,15 @@ impl Renderer {
                 let wrap = ann.text_wrap(text);
                 Some((
                     i,
-                    self.text_edit_bounds_wrapped(&text.text, text, wrap, screen),
+                    self.text_edit_bounds_wrapped(&text.text, text, wrap, screen, Markup::Rendered),
                 ))
             })
             .collect()
     }
 
     pub fn text_edit_bounds(&mut self, text: &str, item: &TextItem, screen: Screen) -> Rect {
-        self.text_edit_bounds_wrapped(text, item, None, screen)
+        // What the pointer sees: this is the box a link is followed from, and the text is at rest.
+        self.text_edit_bounds_wrapped(text, item, None, screen, Markup::Rendered)
     }
 
     /// The measured box of `text` at the wrap width its container gives it. The selection frame and
@@ -4870,10 +4888,19 @@ impl Renderer {
         item: &TextItem,
         wrap: Option<f32>,
         screen: Screen,
+        markup: Markup,
     ) -> Rect {
-        self.prepare_text(text, item, screen, wrap)
+        let bounds = self
+            .prepare_text(text, item, screen, wrap, markup)
             .paint_bounds
-            .grown(CURSOR_WIDTH)
+            .grown(CURSOR_WIDTH);
+        // A text whose markers render to nothing — `## ` on its own — still has to be clickable, or
+        // the only way back into it would be to undo the last character.
+        Rect {
+            w: bounds.w.max(item.size * 0.5),
+            h: bounds.h.max(item.size),
+            ..bounds
+        }
     }
 
     /// Where a bound label belongs: horizontally centred on the container, or on the measured
@@ -4887,7 +4914,7 @@ impl Renderer {
         };
         let wrap = shape.label_wrap();
         let bounds = self
-            .prepare_text(&item.text, item, screen, wrap)
+            .prepare_text(&item.text, item, screen, wrap, Markup::Rendered)
             .paint_bounds;
         let centre = shape.label_point();
         let mut placed = item.clone();
@@ -4947,9 +4974,19 @@ impl Renderer {
     /// pure layer having to lay text out.
     pub fn wrapped_text_height(&mut self, text: &str, note: &Note, screen: Screen) -> f32 {
         let item = note.text_item();
-        self.prepare_text(text, &item, screen, Some(note.text_box().w))
+        let wrap = Some(note.text_box().w);
+        // Both forms: while the note is being edited the raw text is what shows, and once the edit
+        // ends the rendered one is. A heading is taller than its own source line, so fitting only the
+        // form on screen would spill on the next keystroke.
+        let raw = self
+            .prepare_text(text, &item, screen, wrap, Markup::Raw)
             .paint_bounds
-            .h
+            .h;
+        let rendered = self
+            .prepare_text(text, &item, screen, wrap, Markup::Rendered)
+            .paint_bounds
+            .h;
+        raw.max(rendered)
     }
 
     /// `reveal` is the logical x a progress animation has uncovered: glyphs on its far side are
@@ -5033,7 +5070,11 @@ impl Renderer {
             }
             return;
         }
-        let mut prepared = self.prepare_text(display.as_ref(), item, screen, wrap);
+        let markup = match edit {
+            Some(_) => Markup::Raw,
+            None => Markup::Rendered,
+        };
+        let mut prepared = self.prepare_text(display.as_ref(), item, screen, wrap, markup);
         let geometry = caret_geometry(&prepared, caret.unwrap_or(committed.len()), preedit.len());
         self.draw_prepared_text_clipped(pixmap, item, screen, &mut prepared, None, clip);
         if edit.is_some() {
@@ -5108,7 +5149,11 @@ impl Renderer {
         if display.is_empty() && edit.is_none() {
             return;
         }
-        let mut prepared = self.prepare_text(display.as_ref(), item, screen, wrap);
+        let markup = match edit {
+            Some(_) => Markup::Raw,
+            None => Markup::Rendered,
+        };
+        let mut prepared = self.prepare_text(display.as_ref(), item, screen, wrap, markup);
         let geometry = caret_geometry(&prepared, caret.unwrap_or(committed.len()), preedit.len());
         self.draw_prepared_text(pixmap, item, screen, &mut prepared, reveal);
 
@@ -5681,6 +5726,37 @@ struct ToolbarPill {
 /// The configured canvas-text face. A family name is passed to the system font database, so the
 /// formats the user's fontconfig/fontdb supports (TTC, TTF, OTF and system fallbacks) work without a
 /// bundled file. Empty means the same sans-serif the rest of the interface uses.
+/// Whether a text is laid out as the markdown it holds, or as the characters an edit shows. The
+/// choice is the caller's because it is about *which form the user is looking at*: an edit shows what
+/// can be typed into, and everything else shows what was written.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Markup {
+    /// The stored characters themselves: markers visible, strengths and sizes at their own.
+    Raw,
+    /// The text through [`markdown::runs`]: markers gone, headings larger, the rest styled.
+    Rendered,
+}
+
+/// The font attributes of one styled run of a document's text. Heading size multiplies the text's own
+/// size, so the same document reads the same at every zoom.
+fn markup_attrs(style: markdown::Style, size: f32) -> Attrs<'static> {
+    let mut attrs = text_attrs();
+    if style.bold || style.heading.is_some() {
+        attrs = attrs.weight(Weight::BOLD);
+    }
+    if style.italic {
+        attrs = attrs.style(FontStyle::Italic);
+    }
+    if style.code {
+        attrs = attrs.family(Family::Monospace);
+    }
+    if let Some(level) = style.heading {
+        let scale = markdown::heading_scale(level);
+        attrs = attrs.metrics(Metrics::new(size * scale, size * scale * LINE_HEIGHT_SCALE));
+    }
+    attrs
+}
+
 fn text_attrs() -> Attrs<'static> {
     let font = config::current().font.trim();
     if font.is_empty() {
@@ -9423,8 +9499,13 @@ mod tests {
         let mut note = Note::new(0.0, 0.0, "#f6d32d", "2026/10/14".into());
         note.w = 200.0;
         let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda";
-        let prepared =
-            renderer.prepare_text(text, &note.text_item(), screen, Some(note.text_box().w));
+        let prepared = renderer.prepare_text(
+            text,
+            &note.text_item(),
+            screen,
+            Some(note.text_box().w),
+            Markup::Raw,
+        );
         let lines: Vec<(usize, f32, f32)> = prepared
             .buffer
             .layout_runs()

@@ -62,8 +62,9 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextIn
 
 use crate::input::{Nav, PinchData};
 use crate::render::{
-    DamageRegion, FrameCache, Renderer, Screen, action_card_bounds, buffer_format, cards_bounds,
-    color_strip_bounds, snap_hint_bounds, toolbar_bounds, transient_bounds, transient_damage,
+    DamageRegion, FrameCache, Markup, Renderer, Screen, action_card_bounds, buffer_format,
+    cards_bounds, color_strip_bounds, snap_hint_bounds, toolbar_bounds, transient_bounds,
+    transient_damage,
 };
 use crate::store::{self, Store};
 
@@ -5366,7 +5367,13 @@ impl App {
         ann.texts.iter().position(|t| {
             let wrap = ann.text_wrap(t);
             self.renderer
-                .text_edit_bounds_wrapped(&t.text, t, wrap, Screen { scale, view })
+                .text_edit_bounds_wrapped(
+                    &t.text,
+                    t,
+                    wrap,
+                    Screen { scale, view },
+                    Markup::Rendered,
+                )
                 .contains(x, y)
         })
     }
@@ -6229,6 +6236,9 @@ impl App {
                     &edit.item,
                     wrap,
                     Screen { scale, view },
+                    // The overlay is what is on screen while the edit lasts, and it shows the raw
+                    // characters, caret and all.
+                    Markup::Raw,
                 ))
             })
         });

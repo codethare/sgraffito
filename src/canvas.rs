@@ -3572,11 +3572,14 @@ impl TextItem {
     /// ponytail: one em per character plus half an em of margin, not real glyph metrics.
     pub fn paint_bounds(&self) -> Rect {
         let (lines, chars) = self.extent();
+        // A heading paints taller than its own line: the estimate reserves the largest one, because a
+        // damaged frame may never paint outside the box it declared.
+        let scale = crate::markdown::max_heading_scale(&self.text);
         Rect {
             x: self.x,
             y: self.y,
             w: self.size * chars,
-            h: 1.2 * self.size * lines,
+            h: 1.2 * self.size * lines * scale,
         }
         .grown(self.size * 0.5)
     }

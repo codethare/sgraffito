@@ -4,7 +4,7 @@ use sgraffito::canvas::{
     ToolbarAction, Transform, View, selection_frame, selection_frame_with,
 };
 use sgraffito::render::{
-    DAMAGE_SLACK, DamageRegion, FrameCache, Renderer, Screen, action_card_bounds,
+    DAMAGE_SLACK, DamageRegion, FrameCache, Markup, Renderer, Screen, action_card_bounds,
     action_card_duplicate_bounds, action_card_edit_bounds, action_card_move_bounds,
     action_card_space_bounds, buffer_format, cards_bounds, rail_column, sketched_shape,
     toolbar_bounds, transient_bounds, transient_damage,
@@ -137,6 +137,87 @@ fn text_item_draws_ink() {
     );
     assert!(ink(&buf) > 0);
     assert_eq!(alpha(&buf, W, 190, 90), 0);
+}
+
+/// A document's text is laid out as the markdown it holds: the heading's own line is taller than the
+/// body's, which only happens if the paint path asked the markup reader rather than the raw string.
+#[test]
+fn a_markdown_heading_paints_bigger_than_its_body() {
+    let mut buf = buffer(W, H);
+    let a = ann(
+        vec![],
+        vec![TextItem {
+            x: 4.0,
+            y: 2.0,
+            color: "#ffffff".into(),
+            size: 20.0,
+            text: "## head\nhead".into(),
+            link: None,
+            container: None,
+        }],
+    );
+    Renderer::new().render(
+        &mut buf,
+        W,
+        H,
+        1.0,
+        View::default(),
+        &a,
+        &Overlay::default(),
+        None,
+    );
+    // The rows that carry glyphs, grouped into the lines they form.
+    let mut bands: Vec<(u32, u32)> = Vec::new();
+    for y in 0..H {
+        let inked = (0..W).any(|x| content(&buf, W, x, y));
+        match bands.last_mut() {
+            Some((_, end)) if *end + 1 == y && inked => *end = y,
+            _ if inked => bands.push((y, y)),
+            _ => {}
+        }
+    }
+    assert_eq!(bands.len(), 2, "expected two lines, got {bands:?}");
+    let head = bands[0].1 - bands[0].0 + 1;
+    let body = bands[1].1 - bands[1].0 + 1;
+    assert!(
+        head as f32 > body as f32 * 1.3,
+        "the heading is not larger than the body: {head} vs {body}"
+    );
+}
+
+/// The same text measured both ways: the rendered form is what the reader sees, so its markers take
+/// no room, and the raw form is what an edit shows.
+#[test]
+fn a_text_measures_differently_rendered_and_raw() {
+    let mut renderer = Renderer::new();
+    let item = TextItem {
+        x: 0.0,
+        y: 0.0,
+        color: "#fff".into(),
+        size: 20.0,
+        text: "## Title".into(),
+        link: None,
+        container: None,
+    };
+    let screen = Screen {
+        scale: 1.0,
+        view: View::default(),
+    };
+    let raw = renderer.text_edit_bounds_wrapped(&item.text, &item, None, screen, Markup::Raw);
+    let rendered =
+        renderer.text_edit_bounds_wrapped(&item.text, &item, None, screen, Markup::Rendered);
+    assert!(
+        rendered.w < raw.w - 8.0,
+        "the hashes still take room: {} vs {}",
+        rendered.w,
+        raw.w
+    );
+    assert!(
+        rendered.h > raw.h,
+        "the heading is not taller than its own source: {} vs {}",
+        rendered.h,
+        raw.h
+    );
 }
 
 #[test]
@@ -4330,6 +4411,7 @@ fn a_bound_label_wraps_and_centres_inside_each_closed_container() {
                 scale: 1.0,
                 view: View::default(),
             },
+            Markup::Rendered,
         );
         assert!(
             measured.w <= wrap + 12.0,

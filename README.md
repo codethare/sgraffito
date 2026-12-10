@@ -251,6 +251,14 @@ Errors and state changes go to stderr and to `$XDG_STATE_HOME/sgraffito/sgraffit
 - An empty label is removed when its edit ends; a label is removed with its container and is copied, moved to another board or duplicated with it even when only the container was selected. `edit` point editing remains on the action card and `Enter`; double click never changes a line's vertices.
 - Labels stay upright when their container is rotated, because text has no angle of its own; rotation re-centres the label on the turned container's centre.
 
+## Document text is markdown
+
+- A text box and a sticky note store exactly what was typed. While one is being edited it is laid out raw — the markers are visible, and the caret indexes the stored characters — and once the edit ends the same string is read as markdown and drawn.
+- Rendered: `#` to `######` headings (larger and bold), `**bold**` / `__bold__`, `*italic*` / `_italic_`, `~~` is not rendered, `` `code` `` and fenced ``` blocks (monospace), `- ` / `* ` / `+ ` bullets (the marker becomes `• `), `> ` quotes (italic), and `[label](address)` (the label only: the address comes back when the text is edited). `\` shows the marker it escapes.
+- Everything else stays as typed: tables, images, ordered-list numbering (the digits are content), horizontal rules, nested lists and setext headings. A marker with no closer is the character itself, so `2 * 3 * 4` and `snake_case` are text.
+- Nothing derived is stored: the rendering is recomputed from the string, so a file opens the same after an upgrade and the schema is unchanged. A text that renders to nothing (a lone `## `) keeps a small box so a click can still reopen it.
+- The damage a text declares is an estimate that reserves the largest heading in it, because a repaint may never paint outside its declared box.
+
 ## Rendering performance
 
 - The committed document is kept in an offscreen raster per output, so a localized frame copies only its damage instead of repainting every element. A patterned backdrop (grid or dots) is a reusable layer above that raster; it is released for transparent and solid backdrops where a copy would cost as much as a memset.
