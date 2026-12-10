@@ -1,7 +1,8 @@
 //! `space`: equal gaps between the closed shapes of a selection, and the connectors that follow them.
 
 use sgraffito::canvas::{
-    Attachment, Board, ItemId, Note, Rect, SPACE_GAP, Shape, ShapeKind, Stroke, item_bounds,
+    Attachment, Board, ItemId, Note, Rect, SPACE_GAP, SPACE_REPEL_LIMIT, Shape, ShapeKind, Stroke,
+    item_bounds,
 };
 
 fn shape(id: u64, kind: ShapeKind, from: [f32; 2], to: [f32; 2]) -> Shape {
@@ -380,8 +381,10 @@ fn a_run_that_would_land_on_a_shape_gives_way() {
 
 /// A run boxed in on both sides: the shape it overlaps is not the shape that blocks the escape, so
 /// no slide clears the board and the shapes in the way have to give ground.
+/// A shape under the middle of the run cannot be slid along the row without a move as long as the
+/// run, so it leaves the row instead: it steps out by the run's height, not its width.
 #[test]
-fn a_run_with_no_room_moves_the_shapes_instead() {
+fn a_shape_inside_the_run_leaves_the_row() {
     let mut board = board(vec![
         rect(1, 0.0, 80.0),
         rect(2, 400.0, 80.0),
@@ -402,11 +405,18 @@ fn a_run_with_no_room_moves_the_shapes_instead() {
         );
     }
     let after = box_of(&board, 2);
+    assert_eq!(
+        after.x, before.x,
+        "the shape was shoved along the row instead of stepping out of it"
+    );
     assert!(
-        (after.x - before.x).abs() > 1.0,
-        "the shape in the way did not give ground: {before:?} -> {after:?}, run {:?} and {:?}",
-        box_of(&board, 0),
-        box_of(&board, 1)
+        (after.y - before.y).abs() > 1.0,
+        "the shape in the way did not move: {before:?} -> {after:?}"
+    );
+    assert!(
+        (after.y - before.y).abs() <= SPACE_REPEL_LIMIT + 0.01,
+        "the step out of the row was {:?} px",
+        after.y - before.y
     );
 }
 
@@ -449,8 +459,85 @@ fn spacing_twice_after_a_dodge_changes_nothing() {
 
 /// Random boards, fixed seed: whatever the selection and whatever sits in the way, the run keeps one
 /// gap along its axis and no two closed shapes end up on top of each other.
+/// A shape nicked at its edge slides along the row: that is the shorter move, and it keeps the
+/// block in the row it was in.
 #[test]
-fn many_random_runs_never_land_on_a_shape() {
+fn a_shape_nicked_by_the_run_slides_along_the_row() {
+    let mut board = board(vec![
+        rect(1, 0.0, 80.0),
+        rect(2, 400.0, 80.0),
+        shape(3, ShapeKind::Rect, [330.0, 0.0], [900.0, 60.0]),
+    ]);
+    let selected = [item(0), item(1)];
+    let before = box_of(&board, 2);
+    assert!(board.space_even(&selected, false, SPACE_GAP).is_some());
+    let after = box_of(&board, 2);
+    assert_eq!(after.y, before.y, "the block left its row");
+    let moved = after.x - before.x;
+    assert!(
+        moved > 0.0,
+        "the block did not slide aside: {before:?} -> {after:?}"
+    );
+    assert!(
+        moved <= SPACE_REPEL_LIMIT + 0.01,
+        "the block slid {moved} px"
+    );
+    assert_eq!(overlaps(&board, &selected, 0.0), Vec::new());
+}
+
+/// A wide, shallow wall cannot be cleared along the row without a long move, so it slips across
+/// instead: it clears the run's height rather than its width.
+#[test]
+fn a_wide_wall_slips_across_instead_of_being_shoved_sideways() {
+    let mut board = board(vec![
+        rect(1, 0.0, 80.0),
+        rect(2, 400.0, 80.0),
+        shape(3, ShapeKind::Rect, [-300.0, 20.0], [700.0, 80.0]),
+    ]);
+    let selected = [item(0), item(1)];
+    let before = box_of(&board, 2);
+    assert!(board.space_even(&selected, false, SPACE_GAP).is_some());
+    let after = box_of(&board, 2);
+    assert_eq!(after.x, before.x, "the wall was shoved along the row");
+    assert!(
+        after.y > before.y + 1.0,
+        "the wall did not slip across: {before:?} -> {after:?}"
+    );
+    assert!(
+        (after.y - before.y) <= SPACE_REPEL_LIMIT + 0.01,
+        "the wall slipped {:?} px",
+        after.y - before.y
+    );
+    assert_eq!(overlaps(&board, &selected, 0.0), Vec::new());
+}
+
+/// A block the press cannot clear without moving it farther than the limit stays where it is: a
+/// press nudges, it does not drag the drawing out of shape.
+#[test]
+fn an_overlap_beyond_reach_is_left_alone() {
+    let tall = |id: u64, x: f32| shape(id, ShapeKind::Rect, [x, 0.0], [x + 80.0, 200.0]);
+    let mut board = board(vec![
+        tall(1, 0.0),
+        tall(2, 400.0),
+        shape(3, ShapeKind::Rect, [0.0, 0.0], [600.0, 200.0]),
+    ]);
+    let before = box_of(&board, 2);
+    assert!(
+        board
+            .space_even(&[item(0), item(1)], false, SPACE_GAP)
+            .is_some()
+    );
+    assert_eq!(
+        box_of(&board, 2),
+        before,
+        "the block moved although clearing it was out of reach"
+    );
+}
+
+/// Random boards, fixed seed: whatever the selection and whatever sits in the way, the run keeps one
+/// gap along its axis and no shape the press did not select is nudged farther than the limit.
+#[test]
+fn a_press_never_moves_a_shape_farther_than_the_limit() {
     let mut seed: u64 = 0x5eed_1a2b_3c4d_5e6f;
     let mut next = |limit: u64| {
         seed = seed
@@ -478,23 +565,17 @@ fn many_random_runs_never_land_on_a_shape() {
         let selected: Vec<ItemId> = (0..held).map(item).collect();
         let before: Vec<Rect> = (0..count).map(|index| box_of(&board, index)).collect();
         board.space_even(&selected, false, SPACE_GAP);
-        // A press may move a shape it did not select; it may not press one into another, so every
-        // shape it moved is as answerable for the result as the selection.
-        let mut answerable = selected.clone();
         for (index, was) in before.iter().enumerate() {
-            let now = box_of(&board, index);
-            if (now.x - was.x).abs() > 0.01 || (now.y - was.y).abs() > 0.01 {
-                let id = item(index);
-                if !answerable.contains(&id) {
-                    answerable.push(id);
-                }
+            if selected.contains(&item(index)) {
+                continue;
             }
+            let now = box_of(&board, index);
+            let moved = (now.x - was.x).hypot(now.y - was.y);
+            assert!(
+                moved <= SPACE_REPEL_LIMIT + 0.01,
+                "round {round} moved shape {index} {moved} px"
+            );
         }
-        let left = overlaps(&board, &answerable, 0.0);
-        assert!(
-            left.is_empty(),
-            "round {round} left shapes overlapping: {left:?}"
-        );
         let along_x = gaps(&board, &(0..held).collect::<Vec<_>>());
         let along_y: Vec<f32> = {
             let mut boxes: Vec<Rect> = (0..held).map(|index| box_of(&board, index)).collect();
@@ -510,76 +591,6 @@ fn many_random_runs_never_land_on_a_shape() {
             "round {round} lost the gap: x={along_x:?} y={along_y:?}"
         );
     }
-}
-
-/// Two small shapes straddle the run, so every slide lands on one of them: pushing both a little is
-/// cheaper than fleeing past the far one, and the run keeps exactly the place `space` gave it.
-#[test]
-fn a_wall_too_wide_to_flee_pushes_the_shapes_before_the_run() {
-    let participants = || vec![rect(1, 0.0, 80.0), rect(2, 400.0, 80.0)];
-    // Where the same pair alone would land: the walls must not change that.
-    let mut alone = board(participants());
-    let selected = [item(0), item(1)];
-    assert!(alone.space_even(&selected, false, SPACE_GAP).is_some());
-    let laid_out: Vec<Rect> = (0..2).map(|index| box_of(&alone, index)).collect();
-
-    let mut crowded = board(participants());
-    crowded.shapes.push(rect(3, laid_out[0].x + 66.0, 20.0));
-    crowded.shapes.push(rect(4, laid_out[1].x + 84.0, 20.0));
-    let walls: Vec<Rect> = (2..4).map(|index| box_of(&crowded, index)).collect();
-    assert!(crowded.space_even(&selected, false, SPACE_GAP).is_some());
-    assert_eq!(overlaps(&crowded, &selected, 0.0), Vec::new());
-    let after: Vec<Rect> = (0..2).map(|index| box_of(&crowded, index)).collect();
-    assert_eq!(
-        after.iter().map(|box_| box_.x).collect::<Vec<_>>(),
-        laid_out.iter().map(|box_| box_.x).collect::<Vec<_>>(),
-        "the run moved although the shapes in the way could give ground"
-    );
-    for (index, wall) in walls.iter().enumerate() {
-        let moved = box_of(&crowded, index + 2);
-        assert!(
-            (moved.x - wall.x).abs() > 1.0,
-            "wall {index} did not give ground: {wall:?} -> {moved:?}"
-        );
-    }
-}
-
-/// Two shapes in the way on the same side move as one train: they keep the distance they had, so
-/// giving ground never presses them into each other.
-#[test]
-fn shapes_in_the_way_keep_their_own_gap() {
-    let mut board = board(vec![
-        rect(1, 0.0, 80.0),
-        rect(2, 400.0, 80.0),
-        rect(3, 150.0, 20.0),
-        rect(4, 180.0, 20.0),
-        // Blockers with no room to slide past, so the shapes in the way must move.
-        rect(5, -2000.0, 2008.0),
-        rect(6, 360.0, 1640.0),
-    ]);
-    let selected = [item(0), item(1)];
-    let before: Vec<Rect> = (2..4).map(|index| box_of(&board, index)).collect();
-    assert!(board.space_even(&selected, false, SPACE_GAP).is_some());
-    let after: Vec<Rect> = (2..4).map(|index| box_of(&board, index)).collect();
-    for (index, was) in before.iter().enumerate() {
-        assert!(
-            (after[index].x - was.x).abs() > 1.0,
-            "shape {index} in the way did not move: {was:?} -> {:?}",
-            after[index]
-        );
-    }
-    assert!(
-        !after[0].intersects(after[1]),
-        "the two shapes in the way were pressed into each other: {:?}",
-        after
-    );
-    let gap_before = before[1].x - (before[0].x + before[0].w);
-    let gap_after = after[1].x - (after[0].x + after[0].w);
-    assert!(
-        (gap_after - gap_before).abs() < 0.01,
-        "the train lost its own gap: {gap_before} -> {gap_after}"
-    );
-    assert_eq!(overlaps(&board, &selected, 0.0), Vec::new());
 }
 
 /// A connector riding with a shape that gave ground is routed against the whole board, not just the
@@ -614,4 +625,130 @@ fn a_line_on_a_shape_that_gave_ground_bends_round_a_bystander() {
     );
     assert_eq!(line.roundness, Some(2), "the bent connector is not rounded");
     assert_eq!(overlaps(&board, &selected, 0.0), Vec::new());
+}
+
+/// A shape a pixel past the run is nudged by that pixel: the gap it is missing, not a whole step out
+/// of the row.
+#[test]
+fn a_shape_a_pixel_too_close_is_nudged_by_that_pixel() {
+    let mut board = board(vec![
+        rect(1, 0.0, 80.0),
+        rect(2, 400.0, 80.0),
+        // Its bounds start one pixel past the packed run's right edge, which is 340.
+        shape(3, ShapeKind::Rect, [343.0, 0.0], [423.0, 60.0]),
+    ]);
+    let selected = [item(0), item(1)];
+    let before = box_of(&board, 2);
+    assert!(board.space_even(&selected, false, SPACE_GAP).is_some());
+    let after = box_of(&board, 2);
+    assert_eq!(after.y, before.y, "the shape left its row over one pixel");
+    let moved = after.x - before.x;
+    assert!(
+        (moved - 1.0).abs() < 0.01,
+        "the shape was nudged {moved} px for a one-pixel gap"
+    );
+}
+
+/// The shortest way out is not allowed to land the shape on a neighbour: the next way out is taken.
+#[test]
+fn a_shape_is_not_pushed_into_its_neighbour() {
+    let mut board = board(vec![
+        rect(1, 0.0, 80.0),
+        rect(2, 400.0, 80.0),
+        // Under the middle of the run: both along-row exits are longer than across, so it would slip
+        // straight down onto the shape below it.
+        shape(3, ShapeKind::Rect, [228.0, 0.0], [292.0, 60.0]),
+        shape(4, ShapeKind::Rect, [228.0, 70.0], [292.0, 130.0]),
+    ]);
+    let selected = [item(0), item(1)];
+    let bystander = box_of(&board, 3);
+    assert!(board.space_even(&selected, false, SPACE_GAP).is_some());
+    assert_eq!(
+        box_of(&board, 3),
+        bystander,
+        "the shape the run did not touch moved"
+    );
+    assert!(
+        !box_of(&board, 2).intersects(bystander),
+        "the shape was pushed onto its neighbour: {:?} onto {bystander:?}",
+        box_of(&board, 2)
+    );
+    assert_eq!(overlaps(&board, &selected, 0.0), Vec::new());
+}
+
+/// A shape the press cannot clear does not stop it from clearing another: each overlap is judged on
+/// its own.
+#[test]
+fn an_out_of_reach_shape_does_not_stop_the_others() {
+    let mut board = board(vec![
+        rect(1, 0.0, 80.0),
+        rect(2, 400.0, 80.0),
+        // A big block the run has landed inside: no way out is within the limit.
+        shape(3, ShapeKind::Rect, [-100.0, -110.0], [250.0, 170.0]),
+        // A small one at the run's edge, past the block and reachable in a few pixels.
+        shape(4, ShapeKind::Rect, [300.0, 0.0], [340.0, 60.0]),
+    ]);
+    let selected = [item(0), item(1)];
+    let block = box_of(&board, 2);
+    assert!(board.space_even(&selected, false, SPACE_GAP).is_some());
+    assert_eq!(box_of(&board, 2), block, "the block moved out of reach");
+    let small = box_of(&board, 3);
+    assert!(
+        small.x > 340.0,
+        "the small shape was not seen to: {small:?}"
+    );
+    assert!(
+        !small.intersects(block),
+        "the small shape landed on the block"
+    );
+}
+
+/// Every shape in the way is seen to in one press, not one per round: the cap on rounds is a stall
+/// guard, not a budget of shapes.
+#[test]
+fn every_shape_in_the_way_is_seen_to_in_one_press() {
+    let mut shapes = vec![rect(1, 0.0, 80.0), rect(2, 400.0, 80.0)];
+    // Nine shallow tabs along the run's bottom edge, each one a short step down.
+    for index in 0..9 {
+        let x = 160.0 + index as f32 * 18.0;
+        shapes.push(shape(
+            3 + index as u64,
+            ShapeKind::Rect,
+            [x, 40.0],
+            [x + 10.0, 70.0],
+        ));
+    }
+    let mut board = board(shapes);
+    let selected = [item(0), item(1)];
+    let before: Vec<Rect> = (2..11).map(|index| box_of(&board, index)).collect();
+    assert!(board.space_even(&selected, false, SPACE_GAP).is_some());
+    for (index, was) in before.iter().enumerate() {
+        let now = box_of(&board, index + 2);
+        assert!(
+            now.y > was.y + 1.0,
+            "tab {index} was left in the way: {was:?} -> {now:?}"
+        );
+    }
+    assert_eq!(overlaps(&board, &selected, 0.0), Vec::new());
+}
+
+/// The run keeps exactly the place the packing gave it: the repulsion is about what stands in its
+/// way, never about what the user arranged.
+#[test]
+fn a_press_never_moves_the_run_once_it_is_packed() {
+    let participants = || vec![rect(1, 0.0, 80.0), rect(2, 400.0, 80.0)];
+    let mut alone = board(participants());
+    let selected = [item(0), item(1)];
+    assert!(alone.space_even(&selected, false, SPACE_GAP).is_some());
+    let packed: Vec<Rect> = (0..2).map(|index| box_of(&alone, index)).collect();
+    let mut crowded = board(participants());
+    crowded
+        .shapes
+        .push(shape(3, ShapeKind::Rect, [-100.0, -110.0], [250.0, 170.0]));
+    crowded
+        .shapes
+        .push(shape(4, ShapeKind::Rect, [300.0, 0.0], [340.0, 60.0]));
+    assert!(crowded.space_even(&selected, false, SPACE_GAP).is_some());
+    let after: Vec<Rect> = (0..2).map(|index| box_of(&crowded, index)).collect();
+    assert_eq!(after, packed, "the run moved to make room");
 }

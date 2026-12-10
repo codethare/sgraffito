@@ -164,7 +164,8 @@ assert abs(line["from"][0] - shapes[1]["to"][0]) < 0.5, f"{line['from']} vs {sha
 assert abs(line["to"][0] - shapes[2]["from"][0]) < 0.5, f"{line['to']} vs {shapes[2]['from']}"
 
 # No two closed shapes share space after the press. The run packs towards its own centre, and a shape
-# the marquee never reached may now be underneath it; the board must not say so.
+# the marquee never reached may now be underneath it; on this board the way out is short enough, so the
+# board must not say they share it.
 def box_of(shape):
     (x0, y0), (x1, y1) = shape["from"], shape["to"]
     return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)

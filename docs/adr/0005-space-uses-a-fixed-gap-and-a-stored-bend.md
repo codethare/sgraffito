@@ -49,27 +49,41 @@ pulls the shapes together, and anything standing between them — a shape the ma
 under a participant. That is how `space` produced overlaps: not between the shapes it moved, which are
 laid out end to end, but between a moved shape and a neighbour it was packed onto.
 
-The rule now is that a closed shape the selection does not hold never shares space with the run. Excalidraw
+The rule now is that a closed shape the selection does not hold is kept out of the run's way, as far as a
+short nudge can. Excalidraw
 has no equivalent: its `distributeElements` packs a selection and stops, with no collision pass, so a shape
-under the run stays under it. This is therefore a deliberate departure, and the only part of `space` that can move an element the user did
-not select; a connector riding such an element is routed against every closed shape on the board, not only
-the selection.
+under the run stays under it. This is therefore a deliberate departure, and the only part of `space` that can
+move an element the user did not select; a connector riding such an element is routed against every closed
+shape on the board, not only the selection.
 
 **Considered Options**
 
-- Push only the shapes in the way. Simple and it never disturbs the selection's gaps, but a small shape under
-  a long run would be shoved clear of the whole run when the run could have stepped aside by the same
-  distance.
-- Slide only the run. Leaves unselected shapes alone, but a run boxed in on both sides has nowhere to go and
-  would then have to be placed somewhere the user did not ask for.
-- Resolve every pair by half, both sides moving. Reads as "each repels" most literally, and it was rejected
-  for one reason: a half-push of one participant breaks the gap the same press just computed, so the row a
-  user asked to be even comes out uneven wherever a neighbour interfered.
+- Slide the run clear as a block, and give ground with the shapes only when no slide fits. Preserves the
+  gaps by construction, and it was the first answer, but the slide has to clear *every* closed shape on the
+  board, so a small obstacle on the far side of the row moved the run by hundreds of pixels — reported as
+  the drawing stretching like rubber.
+- Push the shapes in the way as one rigid train per side, far enough to clear the whole board. Keeps the
+  pushed shapes' own distances, but it is the same long-move problem from the other side: a 60 px wall under
+  a row travelled 202 px.
+- Resolve every pair by half, both sides moving. Reads as "each repels" most literally, and it would drift
+  the selection's anchor and its gaps on every press, so the row a user asked to be even would come out
+  uneven wherever a neighbour interfered.
+- Leave the overlap alone. Honest, and it is what the rule does when the move is too long, but on its own
+  it drops the request: shapes that nearly coincide must repel.
 
-**Consequences**: the run moves as one block when it can, so a press keeps its gaps whether or not something
-was in the way. The shapes in the way move as one train per side, rigidly, so they keep the distance they had
-from each other, and each train travels far enough to clear the whole board rather than just the run. A press
-therefore never creates an overlap, not even between two shapes it moved; overlaps that were already there
-between shapes it did not touch are left alone, so `space` does not silently tidy the board. Shapes in the way
-move only when fleeing would be farther, and the comparison is against the sum of their displacements. A press
-that changes only the shape in the way still records an undo entry, because the document changed.
+**Decision**: the shape in the way is what moves, by the shorter of its two exits — along the run's own axis
+when that is short enough, across it otherwise — and its displacement is bounded by
+`SPACE_REPEL_LIMIT` (three gaps, about one shape). Two things bound the choice: an exit whose landing place
+would put the shape within the clearance of a third shape is a dead end, and the other exit is tried; and a
+shape the press cannot clear within the limit is left where it is while the rest are still seen to. Because
+the exit is measured against the run's whole box rather than one participant, a shape under the middle of the
+row leaves the row instead of shuffling from one participant to the next. The selection does not move at all:
+its place and its gaps are exactly what the packing computed.
+
+**Consequences**: a press moves the smallest thing by the smallest distance that separates it, which is what
+makes the result read as a nudge rather than a rearrangement. The promise is therefore bounded and best
+effort, not absolute: one gap along the axis, the run's own place unchanged, no shape nudged onto another,
+and no overlap resolved at a cost above three gaps — a backdrop the run has landed inside stays under it,
+rather than the drawing being yanked to get it out. A connector riding a shape that moved is routed against
+every closed shape. A press that changes only the shape in the way still records an undo entry, because the
+document changed.

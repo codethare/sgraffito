@@ -28,6 +28,12 @@ pub const SPACE_GAP: f32 = 32.0;
 /// outlines end up next to each other, never touching.
 pub const SPACE_CLEARANCE: f32 = 2.0;
 
+/// The farthest `space` may move anything to clear an overlap, in logical pixels: three gaps, about
+/// one shape. A press is a nudge, not a rearranging, so an overlap that would cost more than this —
+/// a backdrop the run has landed inside, say — is left where it is rather than dragging the drawing
+/// out of shape.
+pub const SPACE_REPEL_LIMIT: f32 = 3.0 * SPACE_GAP;
+
 /// Drawn diameter of the small midpoint handle a linear element shows on every segment.
 pub const LINEAR_MIDPOINT: f32 = 5.0;
 /// Radius a midpoint handle is grabbed within, in logical pixels.
@@ -1029,9 +1035,8 @@ impl Board {
             }
             moved.push(id);
         }
-        // The packed run may now sit on shapes the selection did not hold. The gaps just computed are
-        // the promise of the key, so the run gives way as one block; a block pinned on both sides has
-        // no room to slide and the shapes in the way move instead.
+        // The packed run may now sit on shapes the selection did not hold. The gaps and the run's
+        // place are the promise of the key, so the run stays and what it landed on gives way.
         let run: Vec<ItemId> = parts.iter().map(|(_, id, _, _)| *id).collect();
         let mut gave_way = false;
         if let Some((shifts, box_)) = self.give_way(&run, vertical, SPACE_CLEARANCE) {
@@ -1182,120 +1187,115 @@ impl Board {
         items
     }
 
-    /// Move the closed shapes of `run` clear of every closed shape they do not hold, keeping the
-    /// run's own gaps.
+    /// Repel every closed shape the run does not hold out of its way, leaving the run itself where
+    /// `space_even` put it.
     ///
-    /// The run gives way as one block, because a single translation is what preserves the gaps
-    /// `space_even` just computed. A block pinned between shapes on both sides has no such
-    /// translation, and then the shapes in the way move instead, each pair meeting again
-    /// `clearance` apart. Every translation is reported, so a connector bound to a shape that moved
-    /// can follow it.
+    /// A press nudges; it does not rearrange. Each shape in the way leaves by the shorter of its two
+    /// exits — along the run's own axis when that is short enough, because a nudge along the row
+    /// keeps every row where it was, and across it otherwise, where a wide shape clears the run's
+    /// height instead of its width. A move may not land the shape on another: a neighbour it would
+    /// hit makes that exit a dead end and the other one is tried. Nothing travels farther than
+    /// [`SPACE_REPEL_LIMIT`] per press, so a shape it cannot clear — a backdrop the run has landed
+    /// inside — is left where it is rather than dragging the drawing out of shape, and the other
+    /// shapes are still seen to. The selection's place and its gaps are never touched: a press that
+    /// is only about what stands in the way must not move what the user arranged.
+    ///
+    /// Every translation is reported, so a connector bound to a shape that moved can follow it.
     fn give_way(&mut self, run: &[ItemId], vertical: bool, clearance: f32) -> Option<GiveWay> {
         let axis = if vertical { 1 } else { 0 };
         let mut shifts: Vec<(ItemId, [f32; 2])> = Vec::new();
         let mut damage: Option<Rect> = None;
-        for _ in 0..SPACE_GIVE_WAY_ROUNDS {
-            let Some(run_boxes) = run
-                .iter()
-                .map(|id| item_bounds(self, *id))
-                .collect::<Option<Vec<Rect>>>()
-            else {
+        for _ in 0..SPACE_REPEL_ROUNDS {
+            // Against the whole run, not one participant: a shape under the middle of the row has to
+            // leave the row, and measuring it against one box would walk it between two of them.
+            let Some(own) = run.iter().try_fold(None, |acc, id| {
+                let box_ = item_bounds(self, *id)?;
+                Some(Some(acc.map_or(box_, |seen: Rect| seen.union(box_))))
+            }) else {
                 break;
             };
-            let others: Vec<(ItemId, Rect)> = self
+            let Some(own) = own else {
+                break;
+            };
+            let touching: Vec<ItemId> = self
                 .closed_items()
                 .into_iter()
-                .filter(|(id, _)| !run.contains(id))
+                .filter(|(id, box_)| !run.contains(id) && own.intersects(box_.grown(clearance)))
+                .map(|(id, _)| id)
                 .collect();
-            let hits: Vec<(ItemId, Rect)> = others
-                .iter()
-                .copied()
-                .filter(|(_, box_)| {
-                    run_boxes
-                        .iter()
-                        .any(|own| own.intersects(box_.grown(clearance)))
-                })
-                .collect();
-            if hits.is_empty() {
+            if touching.is_empty() {
                 break;
             }
-            let run_min = run_boxes
-                .iter()
-                .map(|box_| axis_start(*box_, axis))
-                .fold(f32::INFINITY, f32::min);
-            let run_max = run_boxes
-                .iter()
-                .map(|box_| axis_end(*box_, axis))
-                .fold(f32::NEG_INFINITY, f32::max);
-            // The smallest slide that clears every shape in the way, so the run stays as close to
-            // where the selection was as the board allows.
-            let slide = clear_slide(&run_boxes, &others, axis, clearance, None);
-            // What giving ground would cost: the shapes in the way, moved out of the run's span on
-            // the side their own middle is on. Each side moves as one train, so giving ground never
-            // presses them into each other, and it moves far enough to clear the board rather than
-            // only the run. Moving them is worth it only when fleeing would be farther — a press
-            // that jumps the run past a wall reads as a broken layout, not a tidy one.
-            let middle = (run_min + run_max) / 2.0;
-            let mut pushes: Vec<(ItemId, f32)> = Vec::new();
-            for sign in [1.0_f32, -1.0] {
-                let train: Vec<(ItemId, Rect)> = hits
-                    .iter()
-                    .copied()
-                    .filter(|(_, box_)| (box_.centre()[axis] >= middle) == (sign > 0.0))
-                    .collect();
-                if train.is_empty() {
+            let mut moved = false;
+            for other in touching {
+                let Some(box_) = item_bounds(self, other) else {
+                    continue;
+                };
+                if !own.intersects(box_.grown(clearance)) {
+                    // An earlier shape this round already took its place.
                     continue;
                 }
-                let train_boxes: Vec<Rect> = train.iter().map(|(_, box_)| *box_).collect();
-                let around: Vec<(ItemId, Rect)> = self
-                    .closed_items()
+                // Both ways out on both axes, shortest first, the run's own axis on a tie: a nudge
+                // along the row keeps every row where it was, a slip across keeps the row's order.
+                let mut ways: Vec<(usize, f32, f32, usize)> = [(axis, 0), (1 - axis, 1)]
                     .into_iter()
-                    .filter(|(id, _)| !train.iter().any(|(held, _)| held == id))
+                    .flat_map(|(side, order)| {
+                        exit_moves(own, box_, side, clearance)
+                            .into_iter()
+                            .map(move |(distance, sign)| (side, distance, sign, order))
+                    })
                     .collect();
-                let d = clear_slide(&train_boxes, &around, axis, clearance, Some(sign));
-                let Some(d) = d else {
+                ways.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.3.cmp(&b.3)));
+                let Some((side, distance, sign, _)) =
+                    ways.into_iter().find(|(side, distance, sign, _)| {
+                        *distance <= SPACE_REPEL_LIMIT
+                            && !self.is_taken(*side, *sign * *distance, other, run, box_, clearance)
+                    })
+                else {
+                    // Every way out is out of reach or lands on something: leave this one alone.
                     continue;
                 };
-                if d.abs() < 0.01 {
-                    continue;
-                }
-                pushes.extend(train.iter().map(|(id, _)| (*id, d)));
-            }
-            let push_cost: f32 = pushes.iter().map(|(_, d)| d.abs()).sum();
-            let slide = slide.filter(|d| d.abs() <= push_cost);
-            let mut round: Vec<(ItemId, [f32; 2])> = Vec::new();
-            match slide {
-                Some(d) => {
-                    let delta = directed(axis, d);
-                    round.extend(run.iter().map(|id| (*id, delta)));
-                }
-                None => {
-                    if pushes.is_empty() {
-                        // Nothing can move: the run is already as clear as the board allows.
-                        break;
-                    }
-                    round.extend(pushes.into_iter().map(|(id, d)| (id, directed(axis, d))));
-                }
-            }
-            for (id, delta) in round {
-                let Some(before) = item_bounds(self, id) else {
+                let delta = directed(side, sign * distance);
+                let Some(before) = item_bounds(self, other) else {
                     continue;
                 };
-                let Some(after) = self.shift_item(id, delta) else {
+                let Some(after) = self.shift_item(other, delta) else {
                     continue;
                 };
+                moved = true;
                 let box_ = before.union(after);
                 damage = Some(damage.map_or(box_, |acc| acc.union(box_)));
-                match shifts.iter_mut().find(|(moved, _)| *moved == id) {
-                    Some((_, seen)) => {
-                        seen[0] += delta[0];
-                        seen[1] += delta[1];
+                match shifts.iter_mut().find(|(seen, _)| *seen == other) {
+                    Some((_, total)) => {
+                        total[0] += delta[0];
+                        total[1] += delta[1];
                     }
-                    None => shifts.push((id, delta)),
+                    None => shifts.push((other, delta)),
                 }
+            }
+            if !moved {
+                break;
             }
         }
         damage.map(|box_| (shifts, box_))
+    }
+
+    /// Whether moving `other` by `d` along `side` would land it within `clearance` of a closed shape
+    /// that is neither the run nor the shape itself.
+    fn is_taken(
+        &self,
+        side: usize,
+        d: f32,
+        other: ItemId,
+        run: &[ItemId],
+        box_: Rect,
+        clearance: f32,
+    ) -> bool {
+        let landing = translated(box_, side, d);
+        self.closed_items()
+            .into_iter()
+            .filter(|(id, _)| *id != other && !run.contains(id))
+            .any(|(_, bystander)| landing.intersects(bystander.grown(clearance)))
     }
 
     /// Translate one closed item, returning its box afterwards.
@@ -3905,48 +3905,47 @@ type GiveWay = (Vec<(ItemId, [f32; 2])>, Rect);
 
 /// How many rounds one press may spend looking for room. A pile settles in one or two; the cap keeps
 /// a pathological board from turning a keypress into a stall.
-const SPACE_GIVE_WAY_ROUNDS: usize = 8;
+const SPACE_REPEL_ROUNDS: usize = 8;
 
-/// The smallest translation of `boxes` along `axis` that leaves none of them within `clearance` of
-/// any box in `others` — the room a block needs to stand clear — or `None` when no candidate clears.
-/// `one_way` keeps the search to the side its sign names, which is what a train of shapes giving
-/// ground may use: they move away from the run, never across it.
-fn clear_slide(
-    boxes: &[Rect],
-    others: &[(ItemId, Rect)],
-    axis: usize,
-    clearance: f32,
-    one_way: Option<f32>,
-) -> Option<f32> {
-    let clear = |d: f32| {
-        boxes.iter().all(|own| {
-            let moved = translated(*own, axis, d);
-            others
-                .iter()
-                .all(|(_, other)| !moved.intersects(other.grown(clearance)))
-        })
+/// The ways a box can leave the run along `axis`, each with the distance it needs: the shorter first,
+/// and empty when they already stand `clearance` apart there. A box that is merely too close is given
+/// the gap it is missing, which is what keeps the nudge proportional to what is wrong.
+fn exit_moves(run: Rect, other: Rect, axis: usize, clearance: f32) -> Vec<(f32, f32)> {
+    let (run_start, run_end) = (axis_start(run, axis), axis_end(run, axis));
+    let (other_start, other_end) = (axis_start(other, axis), axis_end(other, axis));
+    let right = run_end - other_start;
+    let left = other_end - run_start;
+    let mut ways: Vec<(f32, f32)> = Vec::new();
+    if right > 0.0 && left > 0.0 {
+        // Overlapping: out by whichever side is nearer.
+        ways.push((right + clearance, 1.0));
+        ways.push((left + clearance, -1.0));
+    } else if right <= 0.0 {
+        // Apart, on the run's right: only worth a nudge while the gap is short of the clearance.
+        if -right < clearance {
+            ways.push((clearance + right, 1.0));
+        }
+    } else if -left < clearance {
+        ways.push((clearance + left, -1.0));
+    }
+    ways.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ways
+}
+
+/// The same box moved `d` along `axis`.
+fn translated(box_: Rect, axis: usize, d: f32) -> Rect {
+    let (start, end) = (axis_start(box_, axis), axis_end(box_, axis));
+    let (x0, x1, y0, y1) = if axis == 0 {
+        (start + d, end + d, box_.y, box_.y + box_.h)
+    } else {
+        (box_.x, box_.x + box_.w, start + d, end + d)
     };
-    if clear(0.0) {
-        return Some(0.0);
+    Rect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
     }
-    let low = boxes
-        .iter()
-        .map(|box_| axis_start(*box_, axis))
-        .fold(f32::INFINITY, f32::min);
-    let high = boxes
-        .iter()
-        .map(|box_| axis_end(*box_, axis))
-        .fold(f32::NEG_INFINITY, f32::max);
-    let mut candidates: Vec<f32> = Vec::new();
-    for (_, other) in others {
-        candidates.push(axis_end(*other, axis) + clearance - low);
-        candidates.push(axis_start(*other, axis) - clearance - high);
-    }
-    if let Some(sign) = one_way {
-        candidates.retain(|d| d.signum() == sign.signum());
-    }
-    candidates.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
-    candidates.into_iter().find(|d| clear(*d))
 }
 
 /// The near end of a box along one axis: `0` is x, `1` is y.
@@ -3962,21 +3961,6 @@ fn axis_end(box_: Rect, axis: usize) -> f32 {
 /// A displacement of `d` along `axis`, as a point offset.
 fn directed(axis: usize, d: f32) -> [f32; 2] {
     if axis == 1 { [0.0, d] } else { [d, 0.0] }
-}
-
-/// The same box moved `d` along `axis`.
-fn translated(box_: Rect, axis: usize, d: f32) -> Rect {
-    if axis == 1 {
-        Rect {
-            y: box_.y + d,
-            ..box_
-        }
-    } else {
-        Rect {
-            x: box_.x + d,
-            ..box_
-        }
-    }
 }
 
 /// Whether a segment passes through the inside of a box. The ends of a bound line sit on their
