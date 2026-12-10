@@ -136,3 +136,40 @@ fn a_file_link_names_a_local_path() {
     assert_eq!(uri_path("https://example.com/a.png"), None);
     assert_eq!(uri_path(""), None);
 }
+
+/// The binary has to say which build it is. A release build that predates a control looks exactly
+/// like a current one, and the file's date is the only thing that tells them apart; without it a
+/// missing control reads as a bug in the feature rather than as a stale artifact.
+#[test]
+fn the_binary_says_which_build_it_is() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sgraffito"))
+        .arg("--version")
+        .output()
+        .expect("the binary did not start");
+    assert!(out.status.success(), "--version exited {}", out.status);
+    let line = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+    assert!(line.starts_with("sgraffito "), "{line}");
+    assert!(
+        line.contains("(debug)") || line.contains("(release)"),
+        "the profile is missing: {line}"
+    );
+    let date = line.rsplit(' ').next().unwrap_or_default();
+    let parts: Vec<&str> = date.split('/').collect();
+    assert_eq!(parts.len(), 3, "the build date is missing: {line}");
+    assert!(
+        parts.iter().all(|part| part.len() == 2 || part.len() == 4),
+        "the build date is not yyyy/mm/dd: {line}"
+    );
+}
+
+#[test]
+fn a_build_with_no_date_says_only_what_it_knows() {
+    assert_eq!(
+        sgraffito::build_line_at("9.9.9", false, None),
+        "sgraffito 9.9.9 (release)"
+    );
+    assert_eq!(
+        sgraffito::build_line_at("9.9.9", true, Some(std::time::UNIX_EPOCH)),
+        "sgraffito 9.9.9 (debug) built 1970/01/01"
+    );
+}

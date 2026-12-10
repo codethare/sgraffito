@@ -38,6 +38,7 @@ Usage:
   sgraffito edit               enter edit mode
   sgraffito lock               go back to the locked mode
   sgraffito clear              erase every annotation
+  sgraffito --version          print the version, the build profile, and the date this file was written
   sgraffito boards             list the boards, marking the one picked last
   sgraffito board <name>       show a board on every screen
   sgraffito board new [name]   create a board and show it
@@ -65,6 +66,10 @@ Compositor key binding example (sway):
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("{}", sgraffito::build_line());
+            return ExitCode::SUCCESS;
+        }
         Some("daemon") => run_daemon(),
         Some("toggle") => send_command("toggle"),
         Some("edit") => send_command("edit"),

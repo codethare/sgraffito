@@ -22,13 +22,19 @@ one codegen unit), which is what keeps a pan or a zoom of a dense drawing intera
 not `target/debug`: an unoptimised frame of the AI panel with a transcript was measured at 126 ms against
 5 ms in release, which reads as a stutter and a busy core rather than as a slow build. The daemon says
 which one it is on its first line. The stripped
-binary is 4.5 MiB — 4 766 320 bytes, measured on this machine on 2026-12-05 with `cargo build
+binary is 4.8 MiB — 5 017 264 bytes, measured on this machine on 2026-12-10 with `cargo build
 --release` followed by `ls -l target/release/sgraffito`; the size-optimised profile that preceded it
 produced 3.0 MB and cost 2.8x on every whole-surface frame.
+
+Rebuild it after pulling: the daemon you run is the file you built, and a release binary from before a
+feature existed looks exactly like a current one — the missing control reads as a bug in the feature.
+`sgraffito --version` prints the version, the profile and the date the file was written, which is the
+quick way to tell the two apart.
 
 Control commands (they talk to `$XDG_RUNTIME_DIR/sgraffito.sock` and fail if the daemon is not running). The daemon reads control clients outside the Wayland event loop, so an incomplete client cannot delay drawing or keyboard input:
 
 ```sh
+sgraffito --version  # version, build profile, and the date this file was written
 sgraffito toggle   # switch between locked and edit mode
 sgraffito edit     # enter edit mode
 sgraffito lock     # go back to the locked mode
