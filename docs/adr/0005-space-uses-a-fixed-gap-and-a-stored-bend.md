@@ -41,3 +41,35 @@ and the line stretches through the fixed bend — which is exactly how Excalidra
 behave. `Shape::points` already existed, so no schema change and no version bump. Because `space` also
 writes `roundness`, it is not a purely positional action: undo has to cover the style change, and the README
 has to say so, or a reader will assume only coordinates move.
+
+## Amendment: the run never lands on a shape it did not hold
+
+The first version only packed the selection. Because the run is centred on the selection's own box, packing
+pulls the shapes together, and anything standing between them — a shape the marquee never reached — ends up
+under a participant. That is how `space` produced overlaps: not between the shapes it moved, which are
+laid out end to end, but between a moved shape and a neighbour it was packed onto.
+
+The rule now is that a closed shape the selection does not hold never shares space with the run. Excalidraw
+has no equivalent: its `distributeElements` packs a selection and stops, with no collision pass, so a shape
+under the run stays under it. This is therefore a deliberate departure, and the only part of `space` that can move an element the user did
+not select; a connector riding such an element is routed against every closed shape on the board, not only
+the selection.
+
+**Considered Options**
+
+- Push only the shapes in the way. Simple and it never disturbs the selection's gaps, but a small shape under
+  a long run would be shoved clear of the whole run when the run could have stepped aside by the same
+  distance.
+- Slide only the run. Leaves unselected shapes alone, but a run boxed in on both sides has nowhere to go and
+  would then have to be placed somewhere the user did not ask for.
+- Resolve every pair by half, both sides moving. Reads as "each repels" most literally, and it was rejected
+  for one reason: a half-push of one participant breaks the gap the same press just computed, so the row a
+  user asked to be even comes out uneven wherever a neighbour interfered.
+
+**Consequences**: the run moves as one block when it can, so a press keeps its gaps whether or not something
+was in the way. The shapes in the way move as one train per side, rigidly, so they keep the distance they had
+from each other, and each train travels far enough to clear the whole board rather than just the run. A press
+therefore never creates an overlap, not even between two shapes it moved; overlaps that were already there
+between shapes it did not touch are left alone, so `space` does not silently tidy the board. Shapes in the way
+move only when fleeing would be farther, and the comparison is against the sum of their displacements. A press
+that changes only the shape in the way still records an undo entry, because the document changed.

@@ -162,6 +162,19 @@ assert abs(line["points"][0][1] - mid) > 1.0, "the bend sits on the straight lin
 # Both ends still meet their rectangles.
 assert abs(line["from"][0] - shapes[1]["to"][0]) < 0.5, f"{line['from']} vs {shapes[1]['to']}"
 assert abs(line["to"][0] - shapes[2]["from"][0]) < 0.5, f"{line['to']} vs {shapes[2]['from']}"
+
+# No two closed shapes share space after the press. The run packs towards its own centre, and a shape
+# the marquee never reached may now be underneath it; the board must not say so.
+def box_of(shape):
+    (x0, y0), (x1, y1) = shape["from"], shape["to"]
+    return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+
+closed = [box_of(s) for s in shapes.values() if s["kind"] not in ("line", "arrow")]
+closed += [(n["x"], n["y"], n["x"] + n["w"], n["y"] + n["h"]) for n in notes]
+def share(a, b):
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+overlapping = [(i, j) for i in range(len(closed)) for j in range(i + 1, len(closed)) if share(closed[i], closed[j])]
+assert not overlapping, f"closed shapes share space: {overlapping} in {closed}"
 PY
 
 # The screen shows the new layout: the first rectangle is no longer at x 220, and a stroke is drawn

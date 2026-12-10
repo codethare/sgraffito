@@ -306,3 +306,312 @@ fn a_rotated_shape_is_measured_by_the_box_its_outline_sweeps() {
     let b = box_of(&board, 1);
     assert!((b.x - (a.x + a.w) - SPACE_GAP).abs() < 0.01);
 }
+
+/// Every pair of closed shapes on the board, as boxes, that overlap with more than `air` of air
+/// between them. This is the property `space` promises: after it runs, no two closed shapes sit on
+/// top of each other, however the selection happened to sit beside unselected ones.
+fn overlaps(board: &Board, held: &[ItemId], air: f32) -> Vec<(String, String)> {
+    let mut items: Vec<(ItemId, String, Rect)> = Vec::new();
+    for (index, shape) in board.shapes.iter().enumerate() {
+        if shape.kind.is_closed() {
+            items.push((
+                ItemId::Shape(index),
+                format!("shape {} at {:?}", shape.id, shape.from),
+                box_of(board, index),
+            ));
+        }
+    }
+    for (index, note) in board.notes.iter().enumerate() {
+        let id = ItemId::Note(index);
+        let box_ = item_bounds(board, id).expect("a note has a box");
+        items.push((id, format!("note {index} at {} {}", note.x, note.y), box_));
+    }
+    let mut found = Vec::new();
+    for i in 0..items.len() {
+        for j in i + 1..items.len() {
+            // Two shapes the selection never held may already overlap: that is the drawing, not
+            // something `space` did, and tidying it would be the board rearranging itself.
+            if !held.contains(&items[i].0) && !held.contains(&items[j].0) {
+                continue;
+            }
+            let (a, b) = (items[i].2, items[j].2);
+            if a.x < b.x + b.w + air
+                && b.x < a.x + a.w + air
+                && a.y < b.y + b.h + air
+                && b.y < a.y + a.h + air
+            {
+                found.push((items[i].1.clone(), items[j].1.clone()));
+            }
+        }
+    }
+    found
+}
+
+/// The run's own gap, read off the packed boxes in the order they were laid out.
+fn gaps(board: &Board, indices: &[usize]) -> Vec<f32> {
+    let mut boxes: Vec<Rect> = indices.iter().map(|index| box_of(board, *index)).collect();
+    boxes.sort_by(|a, b| a.x.total_cmp(&b.x));
+    boxes
+        .windows(2)
+        .map(|pair| pair[1].x - (pair[0].x + pair[0].w))
+        .collect()
+}
+
+/// A shape the selection does not hold sits where the packed run lands. Pushing `space` must not
+/// leave it under a participant: the two give way to each other.
+#[test]
+fn a_run_that_would_land_on_a_shape_gives_way() {
+    let mut board = board(vec![
+        rect(1, 0.0, 80.0),
+        rect(2, 400.0, 80.0),
+        rect(3, 150.0, 80.0),
+    ]);
+    let selected = [item(0), item(1)];
+    let damage = board.space_even(&selected, false, SPACE_GAP);
+    assert!(damage.is_some(), "the run did not move at all");
+    assert_eq!(overlaps(&board, &selected, 0.0), Vec::new());
+    for gap in gaps(&board, &[0, 1]) {
+        assert!(
+            (gap - SPACE_GAP).abs() < 0.01,
+            "the run lost its gap: {gap}"
+        );
+    }
+}
+
+/// A run boxed in on both sides: the shape it overlaps is not the shape that blocks the escape, so
+/// no slide clears the board and the shapes in the way have to give ground.
+#[test]
+fn a_run_with_no_room_moves_the_shapes_instead() {
+    let mut board = board(vec![
+        rect(1, 0.0, 80.0),
+        rect(2, 400.0, 80.0),
+        // The run lands at 144..336 and overlaps this one, which sits in its middle.
+        rect(3, 200.0, 60.0),
+        // Blockers just outside, each too close for the run to slide past the other.
+        rect(4, -2000.0, 2008.0),
+        rect(5, 360.0, 1640.0),
+    ]);
+    let selected = [item(0), item(1)];
+    let before = box_of(&board, 2);
+    assert!(board.space_even(&selected, false, SPACE_GAP).is_some());
+    assert_eq!(overlaps(&board, &selected, 0.0), Vec::new());
+    for gap in gaps(&board, &[0, 1]) {
+        assert!(
+            (gap - SPACE_GAP).abs() < 0.01,
+            "the run lost its gap: {gap}"
+        );
+    }
+    let after = box_of(&board, 2);
+    assert!(
+        (after.x - before.x).abs() > 1.0,
+        "the shape in the way did not give ground: {before:?} -> {after:?}, run {:?} and {:?}",
+        box_of(&board, 0),
+        box_of(&board, 1)
+    );
+}
+
+/// With nothing in the way, only the selected shapes move: `space` does not tidy the rest of the
+/// board as a side effect.
+#[test]
+fn a_clear_run_leaves_every_other_shape_alone() {
+    let mut board = board(vec![
+        rect(1, 0.0, 80.0),
+        rect(2, 400.0, 80.0),
+        rect(3, 0.0, 80.0),
+        rect(4, 400.0, 80.0),
+    ]);
+    board.shapes[3].from[1] = 300.0;
+    board.shapes[3].to[1] = 360.0;
+    board.shapes[2].from[1] = 300.0;
+    board.shapes[2].to[1] = 360.0;
+    let before: Vec<[f32; 2]> = board.shapes.iter().map(|shape| shape.from).collect();
+    let selected = [item(0), item(1)];
+    assert!(board.space_even(&selected, false, SPACE_GAP).is_some());
+    assert_eq!(board.shapes[2].from, before[2], "an unselected shape moved");
+    assert_eq!(board.shapes[3].from, before[3], "an unselected shape moved");
+}
+
+/// The gaps and the cleared board both survive a second press: nothing is left to do, so the key
+/// reports no change and adds no undo entry.
+#[test]
+fn spacing_twice_after_a_dodge_changes_nothing() {
+    let mut board = board(vec![
+        rect(1, 0.0, 80.0),
+        rect(2, 400.0, 80.0),
+        rect(3, 150.0, 80.0),
+    ]);
+    let selected = [item(0), item(1)];
+    assert!(board.space_even(&selected, false, SPACE_GAP).is_some());
+    let settled = board.clone();
+    assert_eq!(board.space_even(&selected, false, SPACE_GAP), None);
+    assert_eq!(board, settled);
+}
+
+/// Random boards, fixed seed: whatever the selection and whatever sits in the way, the run keeps one
+/// gap along its axis and no two closed shapes end up on top of each other.
+#[test]
+fn many_random_runs_never_land_on_a_shape() {
+    let mut seed: u64 = 0x5eed_1a2b_3c4d_5e6f;
+    let mut next = |limit: u64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % limit
+    };
+    for round in 0..200 {
+        let count = 2 + next(5) as usize;
+        let mut shapes = Vec::new();
+        for index in 0..count {
+            let x = next(800) as f32 - 400.0;
+            let y = next(200) as f32 - 100.0;
+            let w = 20.0 + next(180) as f32;
+            let h = 20.0 + next(100) as f32;
+            shapes.push(shape(
+                index as u64 + 1,
+                ShapeKind::Rect,
+                [x, y],
+                [x + w, y + h],
+            ));
+        }
+        let mut board = board(shapes);
+        let held = 2 + next(count as u64 - 1) as usize;
+        let selected: Vec<ItemId> = (0..held).map(item).collect();
+        let before: Vec<Rect> = (0..count).map(|index| box_of(&board, index)).collect();
+        board.space_even(&selected, false, SPACE_GAP);
+        // A press may move a shape it did not select; it may not press one into another, so every
+        // shape it moved is as answerable for the result as the selection.
+        let mut answerable = selected.clone();
+        for (index, was) in before.iter().enumerate() {
+            let now = box_of(&board, index);
+            if (now.x - was.x).abs() > 0.01 || (now.y - was.y).abs() > 0.01 {
+                let id = item(index);
+                if !answerable.contains(&id) {
+                    answerable.push(id);
+                }
+            }
+        }
+        let left = overlaps(&board, &answerable, 0.0);
+        assert!(
+            left.is_empty(),
+            "round {round} left shapes overlapping: {left:?}"
+        );
+        let along_x = gaps(&board, &(0..held).collect::<Vec<_>>());
+        let along_y: Vec<f32> = {
+            let mut boxes: Vec<Rect> = (0..held).map(|index| box_of(&board, index)).collect();
+            boxes.sort_by(|a, b| a.y.total_cmp(&b.y));
+            boxes
+                .windows(2)
+                .map(|pair| pair[1].y - (pair[0].y + pair[0].h))
+                .collect()
+        };
+        let even = |values: &[f32]| values.iter().all(|gap| (gap - SPACE_GAP).abs() < 0.01);
+        assert!(
+            even(&along_x) || even(&along_y),
+            "round {round} lost the gap: x={along_x:?} y={along_y:?}"
+        );
+    }
+}
+
+/// Two small shapes straddle the run, so every slide lands on one of them: pushing both a little is
+/// cheaper than fleeing past the far one, and the run keeps exactly the place `space` gave it.
+#[test]
+fn a_wall_too_wide_to_flee_pushes_the_shapes_before_the_run() {
+    let participants = || vec![rect(1, 0.0, 80.0), rect(2, 400.0, 80.0)];
+    // Where the same pair alone would land: the walls must not change that.
+    let mut alone = board(participants());
+    let selected = [item(0), item(1)];
+    assert!(alone.space_even(&selected, false, SPACE_GAP).is_some());
+    let laid_out: Vec<Rect> = (0..2).map(|index| box_of(&alone, index)).collect();
+
+    let mut crowded = board(participants());
+    crowded.shapes.push(rect(3, laid_out[0].x + 66.0, 20.0));
+    crowded.shapes.push(rect(4, laid_out[1].x + 84.0, 20.0));
+    let walls: Vec<Rect> = (2..4).map(|index| box_of(&crowded, index)).collect();
+    assert!(crowded.space_even(&selected, false, SPACE_GAP).is_some());
+    assert_eq!(overlaps(&crowded, &selected, 0.0), Vec::new());
+    let after: Vec<Rect> = (0..2).map(|index| box_of(&crowded, index)).collect();
+    assert_eq!(
+        after.iter().map(|box_| box_.x).collect::<Vec<_>>(),
+        laid_out.iter().map(|box_| box_.x).collect::<Vec<_>>(),
+        "the run moved although the shapes in the way could give ground"
+    );
+    for (index, wall) in walls.iter().enumerate() {
+        let moved = box_of(&crowded, index + 2);
+        assert!(
+            (moved.x - wall.x).abs() > 1.0,
+            "wall {index} did not give ground: {wall:?} -> {moved:?}"
+        );
+    }
+}
+
+/// Two shapes in the way on the same side move as one train: they keep the distance they had, so
+/// giving ground never presses them into each other.
+#[test]
+fn shapes_in_the_way_keep_their_own_gap() {
+    let mut board = board(vec![
+        rect(1, 0.0, 80.0),
+        rect(2, 400.0, 80.0),
+        rect(3, 150.0, 20.0),
+        rect(4, 180.0, 20.0),
+        // Blockers with no room to slide past, so the shapes in the way must move.
+        rect(5, -2000.0, 2008.0),
+        rect(6, 360.0, 1640.0),
+    ]);
+    let selected = [item(0), item(1)];
+    let before: Vec<Rect> = (2..4).map(|index| box_of(&board, index)).collect();
+    assert!(board.space_even(&selected, false, SPACE_GAP).is_some());
+    let after: Vec<Rect> = (2..4).map(|index| box_of(&board, index)).collect();
+    for (index, was) in before.iter().enumerate() {
+        assert!(
+            (after[index].x - was.x).abs() > 1.0,
+            "shape {index} in the way did not move: {was:?} -> {:?}",
+            after[index]
+        );
+    }
+    assert!(
+        !after[0].intersects(after[1]),
+        "the two shapes in the way were pressed into each other: {:?}",
+        after
+    );
+    let gap_before = before[1].x - (before[0].x + before[0].w);
+    let gap_after = after[1].x - (after[0].x + after[0].w);
+    assert!(
+        (gap_after - gap_before).abs() < 0.01,
+        "the train lost its own gap: {gap_before} -> {gap_after}"
+    );
+    assert_eq!(overlaps(&board, &selected, 0.0), Vec::new());
+}
+
+/// A connector riding with a shape that gave ground is routed against the whole board, not just the
+/// selection: the bystander it ends up crossing is as solid as a selected shape.
+#[test]
+fn a_line_on_a_shape_that_gave_ground_bends_round_a_bystander() {
+    let mut board = board(vec![
+        rect(1, 0.0, 80.0),
+        rect(2, 400.0, 80.0),
+        rect(3, 150.0, 20.0),
+        // A closed shape below the run: never selected, never in the way of the run itself.
+        rect(4, 200.0, 20.0),
+        rect(5, -2000.0, 2008.0),
+        rect(6, 360.0, 1640.0),
+    ]);
+    board.shapes[3].from[1] = 70.0;
+    board.shapes[3].to[1] = 90.0;
+    // The connector leaves the shape in the way from its bottom edge and ends in open space; once
+    // that shape gives ground, the segment runs through the bystander.
+    let mut line = shape(7, ShapeKind::Line, [160.0, 60.0], [300.0, 90.0]);
+    bound(&mut line, Some((3, [0.0, 1.0])), None);
+    board.shapes.push(line);
+    let selected = [item(0), item(1)];
+    assert!(board.space_even(&selected, false, SPACE_GAP).is_some());
+    let line = &board.shapes[6];
+    assert_eq!(
+        line.points.len(),
+        1,
+        "the connector kept its straight run through the bystander: {:?} -> {:?}",
+        line.from,
+        line.to
+    );
+    assert_eq!(line.roundness, Some(2), "the bent connector is not rounded");
+    assert_eq!(overlaps(&board, &selected, 0.0), Vec::new());
+}
