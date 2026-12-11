@@ -19,6 +19,11 @@ pub const MANIFEST_MAX_BYTES: usize = 4000;
 /// read it in full.
 pub const MANIFEST_LABEL_CHARS: usize = 40;
 
+/// What a cut manifest says, so a reply that leaves an element out is read as leaving it alone rather
+/// than as forgetting it.
+const TRUNCATION_NOTICE: &str =
+    "(the list is cut; the elements it leaves out are not yours to touch)\n";
+
 /// One element a patch may name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -55,7 +60,8 @@ impl Manifest {
                 .map(|text| clip(&text.text, MANIFEST_LABEL_CHARS))
                 .unwrap_or_default();
             let line = format!("{} | {} | {}\n", shape.id, kind_name(shape.kind), label);
-            if bytes + line.len() > MANIFEST_MAX_BYTES {
+            // The truncation notice is part of what is sent, so it is part of the budget.
+            if bytes + line.len() + TRUNCATION_NOTICE.len() > MANIFEST_MAX_BYTES {
                 truncated = true;
                 break;
             }
@@ -93,7 +99,7 @@ impl Manifest {
             ));
         }
         if self.truncated {
-            out.push_str("(the list is cut; the elements it leaves out are not yours to touch)\n");
+            out.push_str(TRUNCATION_NOTICE);
         }
         out
     }
@@ -122,9 +128,12 @@ fn kind_name(kind: crate::canvas::ShapeKind) -> &'static str {
     }
 }
 
+/// One line of a label: an embedded newline would read as another element in the manifest, so it is
+/// flattened before anything else sees it.
 fn clip(text: &str, chars: usize) -> String {
-    let mut out: String = text.chars().take(chars).collect();
-    if out.chars().count() < text.chars().count() {
+    let flat = text.replace(['\n', '\r'], " ");
+    let mut out: String = flat.chars().take(chars).collect();
+    if out.chars().count() < flat.chars().count() {
         out.push('…');
     }
     out
@@ -231,7 +240,7 @@ pub fn plan(
             &mut measured,
         );
         let mut moves = Vec::with_capacity(named.len());
-        let mut bounds: Option<Rect> = None;
+        let mut placed_real: Vec<(u64, Rect, [f32; 2])> = Vec::new();
         let mut complete = true;
         // The node's text is what carries the marker; the shape it labels is where its centre goes.
         for text in &laid.texts {
@@ -257,33 +266,37 @@ pub fn plan(
             // The layout adds a node's padding around the measured size, so its box is wider than the
             // element. The element keeps its own size and only its centre travels.
             let centre = [laid_box.x + laid_box.w / 2.0, laid_box.y + laid_box.h / 2.0];
+            placed_real.push((id, current, centre));
+        }
+        if !complete || placed_real.len() != named.len() {
+            continue;
+        }
+
+        // The layout sizes a node from a text tier, clamped to a readable range, so a 500 px element is
+        // spaced as if it were 220 px and the real boxes overlap. The arrangement is the model's; the
+        // spacing is ours: spread the placed elements until their real boxes clear each other.
+        spread(&mut placed_real, MAP_GAP);
+        moves.clear();
+        let mut bounds: Option<Rect> = None;
+        for (id, current, centre) in &placed_real {
+            moves.push((
+                *id,
+                [
+                    centre[0] - (current.x + current.w / 2.0),
+                    centre[1] - (current.y + current.h / 2.0),
+                ],
+            ));
             let target = Rect {
                 x: centre[0] - current.w / 2.0,
                 y: centre[1] - current.h / 2.0,
                 w: current.w,
                 h: current.h,
             };
-            moves.push((
-                id,
-                [
-                    centre[0] - (current.x + current.w / 2.0),
-                    centre[1] - (current.y + current.h / 2.0),
-                ],
-            ));
             bounds = Some(match bounds {
-                Some(box_) => Rect {
-                    x: box_.x.min(target.x),
-                    y: box_.y.min(target.y),
-                    w: (box_.x + box_.w).max(target.x + target.w) - box_.x.min(target.x),
-                    h: (box_.y + box_.h).max(target.y + target.h) - box_.y.min(target.y),
-                },
+                Some(box_) => union(box_, target),
                 None => target,
             });
         }
-        if !complete || moves.len() != named.len() {
-            continue;
-        }
-
         let mut bounds = bounds.unwrap_or(frame);
         // Every arrangement is drawn from its own anchor — a tree grows right from the left edge, a ring
         // from its middle — so the result is moved as a whole onto the frame rather than assumed to have
@@ -305,20 +318,85 @@ pub fn plan(
             .max(bounds.y - grown.y)
             .max(grown.y + grown.h - (bounds.y + bounds.h))
             .max(0.0);
-        let area = bounds.w * bounds.h;
         let patch = Patch {
             moves,
             labels: labels.clone(),
             bounds,
         };
-        if best.as_ref().is_none_or(|(best_overflow, best_area, _)| {
-            (overflow, area) < (*best_overflow, *best_area)
+        // Fitting first, then the narrowest: the layout cost is a width once there are no edges to cross.
+        let cost = if overflow > 0.5 { overflow } else { bounds.w };
+        if best.as_ref().is_none_or(|(best_overflow, best_cost, _)| {
+            (overflow > 0.5, cost) < (*best_overflow > 0.5, *best_cost)
         }) {
-            best = Some((overflow, area, patch));
+            best = Some((overflow, cost, patch));
         }
     }
     best.map(|(_, _, patch)| patch)
         .ok_or_else(|| "the reply's arrangement could not be placed".to_string())
+}
+
+/// Room left between two elements once the layout is spread, in logical pixels.
+const MAP_GAP: f32 = 32.0;
+
+/// The arrangement after `current` in the cycle: the next kind the rules allow for this tree, so a
+/// selection-scope answer can be re-drawn without asking the model again.
+pub fn next_kind(view: Option<ai::MapKind>, tree: &MindNode) -> ai::MapKind {
+    let kinds = ai::layout_kinds(None, None, tree);
+    let kinds = if kinds.is_empty() {
+        vec![ai::MapKind::Tree(ai::Dir::Right)]
+    } else {
+        kinds
+    };
+    match view {
+        Some(current) => {
+            let at = kinds.iter().position(|kind| *kind == current);
+            let next = at.map_or(0, |at| (at + 1) % kinds.len());
+            kinds[next]
+        }
+        None => kinds[0],
+    }
+}
+
+fn union(a: Rect, b: Rect) -> Rect {
+    Rect {
+        x: a.x.min(b.x),
+        y: a.y.min(b.y),
+        w: (a.x + a.w).max(b.x + b.w) - a.x.min(b.x),
+        h: (a.y + a.h).max(b.y + b.h) - a.y.min(b.y),
+    }
+}
+
+/// Nudge the placed elements apart until their real boxes clear each other, keeping the order the layout
+/// chose. The layout spaces estimated text boxes; an element can be much larger than the estimate, so the
+/// box it really occupies decides the gap. Each axis is handled on its own, and an element is only moved
+/// when the pair overlaps on the other axis — a row of three is one pass along x, not a grid.
+fn spread(placed: &mut [(u64, Rect, [f32; 2])], gap: f32) {
+    for axis in 0..2 {
+        let (along, across) = (axis, 1 - axis);
+        let mut order: Vec<usize> = (0..placed.len()).collect();
+        order.sort_by(|a, b| {
+            placed[*a].2[along]
+                .partial_cmp(&placed[*b].2[along])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for pair in order.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let (ca, cb) = (placed[a].2, placed[b].2);
+            let (sa, sb) = (placed[a].1, placed[b].1);
+            let (half_a, half_b) = (
+                if along == 0 { sa.w } else { sa.h } / 2.0,
+                if along == 0 { sb.w } else { sb.h } / 2.0,
+            );
+            let overlap_across = (ca[across] - cb[across]).abs()
+                < (if across == 0 { sa.w } else { sa.h } + if across == 0 { sb.w } else { sb.h })
+                    / 2.0;
+            let needed = half_a + half_b + gap;
+            let have = cb[along] - ca[along];
+            if overlap_across && have < needed {
+                placed[b].2[along] = ca[along] + needed;
+            }
+        }
+    }
 }
 
 /// The `#<id> <label>` nodes of `tree`, in preorder.
@@ -513,6 +591,43 @@ mod tests {
         // Element 1 has a label, so its text is rewritten; element 2 has none, so the reply's words for it
         // are a description and no label is created.
         assert_eq!(patch.labels, vec![(1, "New".to_string())]);
+    }
+
+    #[test]
+    fn a_large_element_is_not_spaced_as_a_small_node() {
+        // The layout sizes a node from a text tier and clamps it; a 500 px wide element is twice the
+        // clamp, and the arrangement must still leave the two boxes apart.
+        let board = Board {
+            shapes: vec![
+                shape(1, ShapeKind::Rect, [0.0, 0.0], [500.0, 120.0]),
+                shape(2, ShapeKind::Rect, [600.0, 0.0], [1100.0, 120.0]),
+            ],
+            ..Board::default()
+        };
+        let manifest = Manifest::of(&board, &[ItemId::Shape(0), ItemId::Shape(1)]);
+        let frame = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 600.0,
+            h: 120.0,
+        };
+        let tree = node("#1 Root", vec![node("#2 Child", vec![])]);
+        let mut measure = measure_of(&board);
+        let patch = plan(&tree, &manifest, &board, frame, None, &mut measure).expect("no plan");
+        let placed: Vec<Rect> = patch
+            .moves
+            .iter()
+            .filter_map(|(id, delta)| {
+                let index = board.shape_index_by_id(*id)?;
+                let mut box_ = crate::canvas::item_bounds(&board, ItemId::Shape(index))?;
+                box_.x += delta[0];
+                box_.y += delta[1];
+                Some(box_)
+            })
+            .collect();
+        let (a, b) = (placed[0], placed[1]);
+        let apart = a.x + a.w <= b.x + 0.5 || b.x + b.w <= a.x + 0.5;
+        assert!(apart, "two large elements still overlap: {a:?} {b:?}");
     }
 
     #[test]

@@ -376,6 +376,8 @@ pub struct Session {
     pub manifest: Option<crate::patch::Manifest>,
     /// The patch the last reply asked for, once it has been read and planned.
     pub patch: Option<crate::patch::Patch>,
+    /// The committed elements the preview stands in for: the raster leaves them out while it is up.
+    pub preview_skip: Vec<crate::canvas::ItemId>,
     /// Where this answer's own box was put on the board, in canvas coordinates. A map grows as the answer
     /// streams, and a fresh search on every rebuild would make it hop across the board; it keeps its
     /// corner while that corner still fits.
@@ -443,6 +445,7 @@ impl Session {
             seed: None,
             manifest: None,
             patch: None,
+            preview_skip: Vec::new(),
             place: None,
             view: None,
         }
@@ -663,6 +666,8 @@ impl Chat {
     pub fn clear_preview(&mut self) {
         let session = self.session_mut();
         session.preview = None;
+        session.patch = None;
+        session.preview_skip.clear();
         // The place the answer was to take is part of the preview, not of the conversation: a request
         // that failed or was committed leaves no instruction behind for the next one.
         session.seed = None;

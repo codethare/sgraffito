@@ -1339,6 +1339,21 @@ impl Board {
                     damage.map_or(before.union(after), |box_| box_.union(before).union(after)),
                 );
             }
+            // A label is centred on its container, so it travels the same distance: the caller re-centres
+            // it with the renderer's measurement afterwards, and until then the preview must show it with
+            // the shape rather than leaving it at the old place.
+            if let Some(text_index) = self.bound_text_index(*id) {
+                let before = item_bounds(self, ItemId::Text(text_index));
+                if let Some(text) = self.texts.get_mut(text_index) {
+                    text.x += delta[0];
+                    text.y += delta[1];
+                }
+                if let (Some(before), Some(after)) =
+                    (before, item_bounds(self, ItemId::Text(text_index)))
+                {
+                    damage = Some(damage.map_or(before.union(after), |box_| box_.union(after)));
+                }
+            }
         }
         for (id, text) in labels {
             if let Some(index) = self.bound_text_index(*id) {
@@ -1354,10 +1369,15 @@ impl Board {
 
     /// The elements a patch would change, as a board of their moved copies. The originals stay committed
     /// and are left out of the raster while the preview is up, so the overlay paints these instead.
-    pub fn patched_preview(&self, moves: &[(u64, [f32; 2])], labels: &[(u64, String)]) -> Board {
+    pub fn patched_preview(
+        &self,
+        moves: &[(u64, [f32; 2])],
+        labels: &[(u64, String)],
+    ) -> (Board, Vec<ItemId>) {
         let mut copy = self.clone();
         copy.apply_patch(moves, labels);
         let mut out = Board::default();
+        let mut skip = Vec::new();
         for (index, shape) in copy.shapes.iter().enumerate() {
             match self.shapes.get(index) {
                 Some(was)
@@ -1365,16 +1385,22 @@ impl Board {
                         && was.to == shape.to
                         && was.points == shape.points
                         && was.rotate == shape.rotate => {}
-                _ => out.shapes.push(shape.clone()),
+                _ => {
+                    out.shapes.push(shape.clone());
+                    skip.push(ItemId::Shape(index));
+                }
             }
         }
         for (index, text) in copy.texts.iter().enumerate() {
             match self.texts.get(index) {
                 Some(was) if was.text == text.text && was.x == text.x && was.y == text.y => {}
-                _ => out.texts.push(text.clone()),
+                _ => {
+                    out.texts.push(text.clone());
+                    skip.push(ItemId::Text(index));
+                }
             }
         }
-        out
+        (out, skip)
     }
 
     /// The live copies of every attached connector for a drag of `items` by `transform`. The

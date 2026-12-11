@@ -110,13 +110,16 @@ fn a_patch_preview_holds_only_what_changed() {
     board.texts.push(label(1, "Old", 10.0, 10.0));
     board.texts.push(label(2, "Other", 210.0, 10.0));
 
-    let preview = board.patched_preview(&[(1, [40.0, 0.0])], &[(1, "New".to_string())]);
-    // The moved shape and its rewritten label stand in for the committed ones; the other shape and its
-    // label are not in the preview, because drawing them again would double their pixels.
+    let (preview, skip) = board.patched_preview(&[(1, [40.0, 0.0])], &[(1, "New".to_string())]);
+    // The moved shape and its label stand in for the committed ones; the other shape and its label are
+    // not in the preview, because drawing them again would double their pixels. The skip list names
+    // exactly the committed elements the preview replaces, so nothing is left painted underneath and
+    // nothing is hidden without a copy.
     assert_eq!(preview.shapes.len(), 1);
     assert_eq!(preview.shapes[0].id, 1);
     assert_eq!(preview.texts.len(), 1);
     assert_eq!(preview.texts[0].text, "New");
+    assert_eq!(skip, vec![ItemId::Shape(0), ItemId::Text(0)]);
     // The document itself is untouched: a preview is not a change.
     assert_eq!(board.texts[0].text, "Old");
     assert_eq!(board.shapes[0].from, [0.0, 0.0]);

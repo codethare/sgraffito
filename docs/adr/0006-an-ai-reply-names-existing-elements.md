@@ -13,21 +13,27 @@ The protocol now has **one reply shape and two targets**. A reply is still exact
   the arrangement the reply describes. Nothing is created and nothing is deleted.
 
 The request carries an **element manifest** for a selection: one line per element, `id | kind | label`, with the
-label cut at 40 characters. The prompt tells the model to write a node as `#<id> <label>`, so the id is read
-from the node's own text and needs no extension to the mermaid grammar. The manifest is captured when the
-request is sent, not when the panel opens, and is capped at 4000 bytes; a manifest that was cut says so, so a
-reply that leaves something out is read as leaving it alone rather than as forgetting it.
+label's newlines flattened to spaces and cut at 40 characters. The prompt tells the model to write a node as
+`#<id> <label>`, so the id is read from the node's own text and needs no extension to the mermaid grammar. The
+manifest is captured when the request is sent, not when the panel opens, and the whole block — truncation
+notice included — is capped at 4000 bytes; a manifest that was cut says so, so a reply that leaves something
+out is read as leaving it alone rather than as forgetting it. The manifest lists the selection's **Shapes**
+only: a note or a free text has no stable id of its own, so it is not a target and never moves. A selection
+without a shape refuses, in the transcript, rather than falling back to drawing a new diagram.
 
 A reply is applied only when all four hold:
 
 1. every node names an id the manifest carried, and no id names two nodes;
 2. every selected element the reply does not name keeps its place, so a patch cannot nudge what it did not name;
-3. the result lies inside the selection's frame, grown by one `SPACE_GAP`; when the arrangement genuinely does
-   not fit, the frame is allowed to grow along the layout's main axis — the frame is the starting range, not a
-   fence, because "keep the answer in the selection" is about not painting over the board;
+3. the result starts inside the selection's frame; the arrangement that fits is preferred, and when none fits
+   the smallest overflow wins instead of refusing — the frame is the starting range, not a fence, because
+   "keep the answer in the selection" is about not painting over the board;
 4. the geometry is ours. The reply gives topology and the model never gives coordinates: the arrangement is
-   chosen by `choose_layout`/`cost` from the same candidates the new-diagram path uses, and the element's own
-   measured size replaces the estimated node size.
+   chosen from the same candidate kinds the new-diagram path uses, costed by where it lands (fitting, then
+   narrower). The layout model sizes a node from a text tier and clamps it, which a 500 px element would beat,
+   so the placed elements are then spread against their **real** boxes until none overlap. The reply's block is
+   the **last** fenced `mermaid` block, the same rule the diagram path already uses so a correction replaces an
+   earlier attempt.
 
 First version: **move** and **rewrite a label's text**. `add` and `remove` are out — they would change element
 identity, so bound labels and line endpoints would drift, and "one undo step back to the same ids" could no
@@ -47,8 +53,42 @@ model must not cross (no coordinates, no new elements).
 **Consequences**: a selection-scope follow-up is cheap and legible — the drawing keeps its content, and only the
 arrangement moves. The assistant cannot grow the drawing, so "add a third branch" needs the user to draw the
 branch first; that is the deliberate trade for stable ids. The manifest is the request's only view of the board,
-so the prompt and the manifest must stay in step: a change to the format is a change to both, in one place
-(`ai::manifest`).
+so the prompt and the manifest must stay in step: the format lives in `patch::Manifest` and `ai::PATCH_PROMPT`,
+and both are changed together. Cycling the arrangement without asking again (`Ctrl`+`L`) re-runs `patch::plan`
+with another kind pinned, because the diagram path would create nodes.
+
+**Excalidraw reference**: `packages/element/src/binding.ts` (`updateBoundElements`, `getBoundPointUpdates`),
+`packages/element/src/align.ts` and `distribute.ts`, `packages/element/src/elbowArrow.ts`,
+`packages/element/src/shape.ts` (line/arrow shape generation).
+
+**Observed behaviour**: there is nothing to observe for this feature because Excalidraw has no model-driven
+board edit. Its nearest machinery is user-driven: `updateBoundElements` recomputes a bound arrow's endpoints when
+the user moves an element, and `alignElements`/`distributeElements` translate elements and then call it. Arrow
+geometry is eager: `mutateElement` routes an elbowed arrow through `updateElbowArrowPoints`, the A* route is
+written into `element.points`, and the renderer draws those stored points.
+
+**Data model**: Excalidraw stores `startBinding`/`endBinding` as `{ elementId, fixedPoint, mode }`; the gap
+(`5 + strokeWidth / 2`) is computed, never stored. sgraffito stores the same idea in `Attachment { shape, at }`,
+and a patch writes nothing new: it moves existing elements, so ids, bindings and labels survive.
+
+**Geometry/algorithm**: ours, not the model's. See decision point 4; the spread pass is the part that makes a
+real element's size authoritative over the layout's clamped node model.
+
+**Rendering**: a patch preview is drawn on the overlay, and the raster leaves the committed originals out through
+`overlay.ai_preview_skip` — the list `Board::patched_preview` returns with the changed elements, so what is hidden
+and what is drawn cannot disagree.
+
+**Undo/selection/persistence**: one applied reply is one undo entry, applied only at commit; a refused reply
+records none. After a commit the moved elements are the selection. Nothing about a patch is persisted beyond the
+ordinary element positions and labels.
+
+**Deliberate deviations**: the model never gives coordinates (Excalidraw's layout actions do their own geometry,
+but from user actions); a patch cannot add or remove elements, which Excalidraw's tools obviously can.
+
+**Verification**: `src/patch.rs` unit tests (manifest, plan, refusals, idempotence, large-element spread),
+`tests/patch.rs` (move, label, bound line, preview/skip, clipping), an `ai` test proving the manifest reaches the
+system turn, and a headless sway run against a local fake endpoint that drives a real selection-scope request and
+checks the committed board by id (`scripts/smoke-patch.sh` once landed).
 
 **Considered options**: a JSON patch language (more expressive, but a second parser, a second validator and a
 second set of failure messages, for edits this version does not perform); model-supplied coordinates (the model
