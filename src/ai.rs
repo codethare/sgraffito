@@ -24,7 +24,8 @@ use calloop::ping::Ping;
 use serde_json::{Value, json};
 
 use crate::canvas::{
-    AiMessageView, AiView, Attachment, Board, Rect, Seed, Shape, ShapeKind, TextBuffer, TextItem,
+    AiMessageView, AiView, Attachment, Board, ItemId, Rect, Seed, Shape, ShapeKind, TextBuffer,
+    TextItem, item_bounds,
 };
 use crate::config::{Config, DEFAULT_AI_MODEL};
 
@@ -2635,6 +2636,23 @@ impl Cost {
     }
 }
 
+/// A candidate arrangement and whether it keeps the rule that an edge never enters a shape it does not
+/// belong to. `pierced` is a count of violations, not a price: a layout that draws one edge through one box
+/// loses to any layout that does not, however wide, so the two are compared in that order and never added.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fit {
+    pub pierced: usize,
+    pub cost: Cost,
+}
+
+impl Fit {
+    /// Lexicographic: no piercing beats a beautiful layout that has one. `Score` is the tie-break among
+    /// equally clean readings, which is exactly where width, crossings and coverage belong.
+    pub fn rank(&self) -> (usize, f32) {
+        (self.pierced, self.cost.score())
+    }
+}
+
 /// The arrangement the rules picked, with what it cost and where it stands.
 #[derive(Debug, Clone)]
 pub struct Choice {
@@ -2642,6 +2660,10 @@ pub struct Choice {
     pub kind: MapKind,
     pub cost: Cost,
     pub place: Option<[f32; 2]>,
+    /// How many edge-box pairs the chosen reading drew through a shape. Counted before any bending.
+    pub pierced: usize,
+    /// Edges that were bent around a box afterwards.
+    pub bent: usize,
 }
 
 /// The arrangements to lay out for this tree: the one the answer named, or — when it named none — what the
@@ -2703,7 +2725,7 @@ pub fn choose_layout(
     preferred: Option<[f32; 2]>,
     measure: &mut TextMeasure<'_>,
 ) -> Choice {
-    let mut best: Option<(f32, Choice)> = None;
+    let mut best: Option<((usize, f32), Choice)> = None;
     for kind in layout_kinds(preference, hint, tree) {
         let board = layout_mindmap(kind, tree, anchor, room, color, measure);
         let board = match seed {
@@ -2719,20 +2741,31 @@ pub fn choose_layout(
             crossings: crossings_of(&board),
             covered: overlap_area(box_, taken) / box_.h.max(1.0),
         };
-        let score = cost.score();
-        if best.as_ref().is_none_or(|(best, _)| score < *best) {
+        let fit = Fit {
+            pierced: piercings_of(&board),
+            cost,
+        };
+        let rank = fit.rank();
+        if best.as_ref().is_none_or(|(best, _)| rank < *best) {
             best = Some((
-                score,
+                rank,
                 Choice {
                     board,
                     kind,
                     cost,
                     place,
+                    pierced: fit.pierced,
+                    // Filled in below, once there is a board to bend.
+                    bent: 0,
                 },
             ));
         }
     }
-    if let Some((_, choice)) = best {
+    if let Some((_, mut choice)) = best {
+        // The rule is a preference across layouts and a repair after the choice: a reading that keeps every
+        // edge out of every box wins, and when none of them does, the edge that still cuts through one is
+        // bent around it rather than left to be read as part of the node.
+        choice.bent = bend_clear(&mut choice.board);
         return choice;
     }
     // A tree with nothing in it: no arrangement has a box to cost, and an empty one is still an answer.
@@ -2747,6 +2780,8 @@ pub fn choose_layout(
             covered: 0.0,
         },
         place: None,
+        pierced: 0,
+        bent: 0,
     }
 }
 
@@ -2775,6 +2810,174 @@ pub fn crossings_of(board: &Board) -> usize {
         }
     }
     crossings
+}
+
+/// How many times an edge enters the inside of a closed shape that is not one of its two ends, counted per
+/// edge and per box: an edge drawn across a column of three owes the reader three knots, not one.
+///
+/// The geometry is the stored polyline — `from`, the bends, `to` — because that is what the renderer draws;
+/// judging the straight parent-to-child line instead would call a bent edge clean while the ink cuts through.
+/// Reading is a translation of the map, and a translation does not change which of its own boxes an edge
+/// enters, so a layout can be judged before its place is known.
+pub fn piercings_of(board: &Board) -> usize {
+    let closed: Vec<(u64, Rect)> = board
+        .shapes
+        .iter()
+        .enumerate()
+        .filter(|(_, shape)| shape.kind.is_closed())
+        .filter_map(|(index, shape)| {
+            let bounds = item_bounds(board, ItemId::Shape(index))?;
+            Some((shape.id, inside_of(shape, bounds)))
+        })
+        .collect();
+    let mut pierced = 0;
+    for shape in &board.shapes {
+        if shape.kind.is_closed() || shape.points.is_empty() && shape.from == shape.to {
+            continue;
+        }
+        let own = [
+            shape.attach[0].map(|at| at.shape),
+            shape.attach[1].map(|at| at.shape),
+        ];
+        let mut previous = shape.from;
+        for vertex in shape
+            .points
+            .iter()
+            .copied()
+            .chain(std::iter::once(shape.to))
+        {
+            for (id, box_) in &closed {
+                if own.contains(&Some(*id)) {
+                    continue;
+                }
+                if crate::canvas::segment_crosses(previous, vertex, *box_) {
+                    pierced += 1;
+                }
+            }
+            previous = vertex;
+        }
+    }
+    pierced
+}
+
+/// The inside of a closed shape as the rule means it: `Shape::bounds` carries the stroke's own reach
+/// (`width / 2 + 1`), so an edge that ends on the outline would otherwise read as having entered the box.
+/// Entering from the ink's inner edge, plus a pixel of margin, is what "touch is not a piercing" means.
+fn inside_of(shape: &Shape, bounds: Rect) -> Rect {
+    bounds.grown(-(shape.width / 2.0 + 1.0))
+}
+
+/// How far a bent edge steps aside, as a fraction of the segment it is bending. The detour also has to clear
+/// the box it goes around, so this is a floor, not the whole rule.
+const BEND_FRACTION: f32 = 0.12;
+/// Bends allowed per board: enough for the column an edge cuts across, small enough that a shape no bend can
+/// clear does not turn into a loop of waypoints.
+const BEND_BUDGET: usize = 3;
+
+/// The board after bending the first edge that still enters a box around it: two waypoints, one where the box
+/// begins along the edge and one where it ends, both clear of its farthest corner. One edge per pass, up to
+/// [`BEND_BUDGET`], and the count returned is edges. The rule itself is a preference across layouts; this is
+/// the repair for the case where every layout on the list cuts through something, and it is a heuristic — a
+/// box wedged so tight that the detour would have to leave the map is left as it is.
+pub fn bend_clear(board: &mut Board) -> usize {
+    let mut bent = 0;
+    for _ in 0..BEND_BUDGET {
+        let Some((index, box_)) = first_piercing(board) else {
+            return bent;
+        };
+        let shape = &mut board.shapes[index];
+        let mut vertices: Vec<[f32; 2]> = Vec::with_capacity(shape.points.len() + 2);
+        vertices.push(shape.from);
+        vertices.extend(shape.points.iter().copied());
+        vertices.push(shape.to);
+        let Some(at) = vertices
+            .windows(2)
+            .position(|pair| crate::canvas::segment_crosses(pair[0], pair[1], box_))
+        else {
+            // The box list and the stored geometry disagree; stop rather than loop.
+            return bent;
+        };
+        let (a, b) = (vertices[at], vertices[at + 1]);
+        let run = [b[0] - a[0], b[1] - a[1]];
+        let length = (run[0] * run[0] + run[1] * run[1]).sqrt().max(1.0);
+        let along = [run[0] / length, run[1] / length];
+        let normal = [-along[1], along[0]];
+        let project = |p: [f32; 2], axis: [f32; 2]| axis[0] * p[0] + axis[1] * p[1];
+        let corners = [
+            [box_.x, box_.y],
+            [box_.x + box_.w, box_.y],
+            [box_.x, box_.y + box_.h],
+            [box_.x + box_.w, box_.y + box_.h],
+        ];
+        // Which side of the segment's line the box is on, and how far its far edge stands from that line: the
+        // waypoint has to clear the box, not merely the segment's own midpoint, or the flanks graze a corner.
+        let centre = box_.centre();
+        let side = if project([centre[0] - a[0], centre[1] - a[1]], normal) > 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let mut reach = 0.0f32;
+        let (mut first, mut last) = (f32::INFINITY, f32::NEG_INFINITY);
+        for corner in corners {
+            let offset = project([corner[0] - a[0], corner[1] - a[1]], normal);
+            reach = reach.max(offset * side);
+            let t = project([corner[0] - a[0], corner[1] - a[1]], along).clamp(0.0, length);
+            first = first.min(t);
+            last = last.max(t);
+        }
+        // Two waypoints, one where the box begins and one where it ends: the middle of the detour is then
+        // parallel to the edge it replaces and stands clear of the box, and neither flank touches a corner.
+        let offset = reach.max(BEND_FRACTION * length).max(6.0) + 2.0;
+        for (order, step) in [first, last].into_iter().enumerate() {
+            let vertex = [
+                a[0] + along[0] * step + normal[0] * offset * side,
+                a[1] + along[1] * step + normal[1] * offset * side,
+            ];
+            let shape = &mut board.shapes[index];
+            shape.points.insert(at + order, vertex);
+            board.sync_connectors();
+        }
+        // One edge, whatever number of waypoints the detour took.
+        bent += 1;
+        continue;
+    }
+    bent
+}
+
+/// The first edge segment that enters a box it does not belong to, with the box it enters.
+fn first_piercing(board: &Board) -> Option<(usize, Rect)> {
+    for (index, shape) in board.shapes.iter().enumerate() {
+        if shape.kind.is_closed() {
+            continue;
+        }
+        let own = [
+            shape.attach[0].map(|at| at.shape),
+            shape.attach[1].map(|at| at.shape),
+        ];
+        let mut previous = shape.from;
+        for vertex in shape
+            .points
+            .iter()
+            .copied()
+            .chain(std::iter::once(shape.to))
+        {
+            for (other, other_shape) in board.shapes.iter().enumerate() {
+                if !other_shape.kind.is_closed() || own.contains(&Some(other_shape.id)) {
+                    continue;
+                }
+                let Some(bounds) = item_bounds(board, ItemId::Shape(other)) else {
+                    continue;
+                };
+                let inside = inside_of(other_shape, bounds);
+                if crate::canvas::segment_crosses(previous, vertex, inside) {
+                    return Some((index, inside));
+                }
+            }
+            previous = vertex;
+        }
+    }
+    None
 }
 
 /// Whether two segments cross properly: each one has an end on either side of the other.
@@ -4044,6 +4247,182 @@ mod tests {
             "proxy = \"http://all\"\nnoproxy = \"localhost, 127.0.0.1\"\n"
         );
         assert_eq!(proxy_config(Some("  "), None, None, None), "");
+    }
+
+    /// A rectangle the rule can see: a closed shape from `(x, y)` to `(x + w, y + h)`.
+    fn boxed(id: u64, x: f32, y: f32, w: f32, h: f32) -> Shape {
+        Shape {
+            file: None,
+            kind: ShapeKind::Rect,
+            color: "#e01b24".into(),
+            width: 3.0,
+            from: [x, y],
+            to: [x + w, y + h],
+            rotate: 0.0,
+            id,
+            points: Vec::new(),
+            roundness: None,
+            attach: [None, None],
+            fill: None,
+            exact: false,
+        }
+    }
+
+    /// An edge between two ids, through the given bends.
+    fn edge(id: u64, from: u64, to: u64, a: [f32; 2], b: [f32; 2], bends: &[[f32; 2]]) -> Shape {
+        Shape {
+            file: None,
+            kind: ShapeKind::Line,
+            color: "#e01b24".into(),
+            width: 2.0,
+            from: a,
+            to: b,
+            rotate: 0.0,
+            id,
+            points: bends.to_vec(),
+            roundness: Some(2),
+            attach: [
+                Some(Attachment {
+                    shape: from,
+                    at: [0.0, 1.0],
+                }),
+                Some(Attachment {
+                    shape: to,
+                    at: [0.0, -1.0],
+                }),
+            ],
+            fill: None,
+            exact: false,
+        }
+    }
+
+    /// The rule's unit: an edge that enters a box it does not belong to is a piercing, counted per box; an
+    /// edge that merely ends on a box's edge is not, and an edge that stops short is not either.
+    #[test]
+    fn a_line_through_a_box_is_a_piercing() {
+        let mut board = Board::default();
+        board.shapes.push(boxed(1, 40.0, -20.0, 20.0, 40.0));
+        board
+            .shapes
+            .push(edge(2, 98, 99, [0.0, 0.0], [100.0, 0.0], &[]));
+        assert_eq!(
+            piercings_of(&board),
+            1,
+            "a line drawn straight through a box is one piercing"
+        );
+
+        // Stopping exactly on the box's edge is a touch, not a piercing: the shrink inside the test makes it
+        // see nothing, which is what lets a bound line use its own outline as a corner without being flagged.
+        let mut touching = Board::default();
+        touching.shapes.push(boxed(1, 40.0, -20.0, 20.0, 40.0));
+        touching
+            .shapes
+            .push(edge(2, 98, 99, [0.0, 0.0], [40.0, 0.0], &[]));
+        assert_eq!(
+            piercings_of(&touching),
+            0,
+            "touching an edge is not entering"
+        );
+
+        // Per edge and box, not per edge: three boxes in the way owe three knots.
+        let mut column = Board::default();
+        for (id, x) in [(1, 20.0), (2, 50.0), (3, 80.0)] {
+            column.shapes.push(boxed(id, x, -20.0, 20.0, 40.0));
+        }
+        column
+            .shapes
+            .push(edge(4, 96, 97, [0.0, 0.0], [120.0, 0.0], &[]));
+        assert_eq!(
+            piercings_of(&column),
+            3,
+            "one edge across a column counts every box it enters"
+        );
+    }
+
+    /// The rule as a fact about the layouts we ship: none of the readings of a realistic map enters a node.
+    /// This is the regression a layout change would have to break, and it is what lets the lexicographic
+    /// ranking cost nothing in practice.
+    #[test]
+    fn no_reading_of_a_realistic_map_pierces_a_node() {
+        let mut measure = |text: &str, size: f32, _wrap: Option<f32>| {
+            (text.chars().count() as f32 * size * 0.6, size * 1.35)
+        };
+        let trees = [
+            "mindmap\n  root((Robot platform))\n    Perception stack\n      Camera and depth\n      Lidar scanner\n      Radar module\n      Ultrasonic ring\n    Actuation stack\n      Wheel motors\n    Power stack\n      Battery pack\n",
+            "mindmap\n  root((Robot platform))\n    Perception stack\n      Camera and depth\n      Lidar scanner\n      Radar module\n    Actuation stack\n      Wheel motors\n      Servo arms\n      Gripper hands\n    Power stack\n      Battery pack\n      Regulator board\n      Charging dock\n",
+            "mindmap\n  root((Late delivery))\n    People\n      Staffing\n    Process\n      Handover\n    Tools\n      Scanner\n    Weather\n      Snow\n",
+            "mindmap\n  root((R))\n    A\n    B\n    C\n    D\n    E\n    F\n    G\n    H\n",
+        ];
+        for src in trees {
+            let tree = parse_mindmap(src).unwrap();
+            let mut kinds = layout_kinds(None, None, &tree);
+            kinds.push(MapKind::Fishbone);
+            for kind in kinds {
+                let board =
+                    layout_mindmap(kind, &tree, [400.0, 300.0], 800.0, "#e01b24", &mut measure);
+                assert_eq!(
+                    piercings_of(&board),
+                    0,
+                    "{kind:?} drew an edge through a node"
+                );
+            }
+        }
+    }
+
+    /// When the choice still leaves an edge cutting a box, one waypoint to the side is enough to clear it —
+    /// the repair behind the rule, using the same offset `space` gives a bent connector.
+    #[test]
+    fn an_edge_left_cutting_through_a_box_is_bent_around_it() {
+        let mut board = Board::default();
+        board.shapes.push(boxed(1, 40.0, -20.0, 20.0, 40.0));
+        board
+            .shapes
+            .push(edge(2, 98, 99, [0.0, 0.0], [100.0, 0.0], &[]));
+        assert_eq!(piercings_of(&board), 1);
+        assert_eq!(bend_clear(&mut board), 1, "one edge was bent");
+        assert_eq!(
+            piercings_of(&board),
+            0,
+            "the bent edge leaves the box alone: {:?}",
+            board.shapes[1].points
+        );
+        assert_eq!(
+            board.shapes[1].points.len(),
+            2,
+            "a detour is two corners — in where the box starts, out where it ends: {:?}",
+            board.shapes[1].points
+        );
+    }
+
+    /// The two rankings are not interchangeable: a clean reading beats a wide one, and the price decides only
+    /// among equally clean readings. Adding the count into `score` is the bug this pins.
+    #[test]
+    fn a_clean_reading_outranks_a_piercing_one_however_wide() {
+        let clean = Fit {
+            pierced: 0,
+            cost: Cost {
+                width: 900.0,
+                crossings: 0,
+                covered: 0.0,
+            },
+        };
+        let pierced = Fit {
+            pierced: 1,
+            cost: Cost {
+                width: 10.0,
+                crossings: 0,
+                covered: 0.0,
+            },
+        };
+        assert!(clean.rank() < pierced.rank(), "one pierced edge loses");
+        let tighter = Fit {
+            pierced: 0,
+            cost: Cost {
+                width: 100.0,
+                ..clean.cost
+            },
+        };
+        assert!(tighter.rank() < clean.rank(), "then the width decides");
     }
 
     /// A request names the model and streams, and carries the prompt as the last user turn.

@@ -2630,12 +2630,14 @@ impl App {
         );
         if !streaming {
             log(&format!(
-                "ai: {:?} at ({:.0}, {:.0}), {} wide, {} crossing(s), {} covered",
+                "ai: {:?} at ({:.0}, {:.0}), {} wide, {} crossing(s), {} pierced, {} bent, {} covered",
                 choice.kind,
                 choice.place.unwrap_or_default()[0],
                 choice.place.unwrap_or_default()[1],
                 choice.cost.width.round(),
                 choice.cost.crossings,
+                choice.pierced,
+                choice.bent,
                 choice.cost.covered.max(0.0).round(),
             ));
         }

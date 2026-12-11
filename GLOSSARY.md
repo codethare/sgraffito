@@ -55,6 +55,15 @@ end can name it.
 The space `space` leaves between adjacent **Closed Shapes** of a **Selection**.
 _Avoid_: margin, padding, inset
 
+**Piercing**:
+One segment of a **Linear Element** passing through the inside of a **Closed Shape** that is not one of its
+two ends. Counted per edge and per shape in the way; touching an outline is not a piercing.
+_Avoid_: overlap, crossing (a crossing is two edges meeting, a piercing is an edge entering a shape)
+
+**Fit**:
+A candidate arrangement of a **Reply**, judged first by whether it has any **Piercing** and only then by its
+cost. A clean reading outranks a cheaper dirty one, whatever the difference in size.
+
 **Reply**:
 What the assistant answers with: prose, then at most one fenced diagram block. The block is the part the board
 can act on.

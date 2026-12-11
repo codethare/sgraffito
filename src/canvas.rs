@@ -4054,7 +4054,7 @@ fn directed(axis: usize, d: f32) -> [f32; 2] {
 /// Whether a segment passes through the inside of a box. The ends of a bound line sit on their
 /// shapes' outlines, so a segment that only meets an edge — the shapes it is bound to, typically —
 /// is not in the way; the box is shrunk by a pixel so a tangent does not count either.
-fn segment_crosses(a: [f32; 2], b: [f32; 2], box_: Rect) -> bool {
+pub(crate) fn segment_crosses(a: [f32; 2], b: [f32; 2], box_: Rect) -> bool {
     let box_ = box_.grown(-1.0);
     if box_.w <= 0.0 || box_.h <= 0.0 {
         return false;

@@ -236,7 +236,7 @@ pub fn plan(
             }
         }
     }
-    let mut best: Option<(f32, usize, f32, Patch)> = None;
+    let mut best: Option<(f32, usize, usize, f32, Patch)> = None;
     for kind in kinds {
         let laid = ai::layout_mindmap(
             kind,
@@ -326,31 +326,37 @@ pub fn plan(
             .max(bounds.y - grown.y)
             .max(grown.y + grown.h - (bounds.y + bounds.h))
             .max(0.0);
+        // Fitting first; then the rule that no edge may cut through a shape; then a reading that does not
+        // weave the bound lines; then the narrowest. The piercing count is taken on the board as it would be
+        // committed — the moves applied and the connectors re-synced — because a line's ink, not its pair of
+        // centres, is what a reader sees cut through a box. The crossings stay at the placed centres.
+        let mut candidate = board.clone();
+        candidate.apply_patch(&moves, &[]);
+        candidate.sync_connectors();
+        let pierced = ai::piercings_of(&candidate);
+        let woven = crossings_at(&placed_real, &line_pairs(board));
         let patch = Patch {
             moves,
             labels: labels.clone(),
             bounds,
         };
-        // Fitting first; then a reading that does not weave the bound lines; then the narrowest. The
-        // crossings are counted at the placed centres, so a reading that fans its connectors apart wins
-        // over a tighter one that draws them across each other.
-        let woven = crossings_at(&placed_real, &line_pairs(board));
         if best
             .as_ref()
-            .is_none_or(|(best_overflow, best_woven, best_width, _)| {
-                (overflow > 0.5, woven, overflow, bounds.w)
+            .is_none_or(|(best_overflow, best_pierced, best_woven, best_width, _)| {
+                (overflow > 0.5, pierced, woven, overflow, bounds.w)
                     < (
                         *best_overflow > 0.5,
+                        *best_pierced,
                         *best_woven,
                         *best_overflow,
                         *best_width,
                     )
             })
         {
-            best = Some((overflow, woven, bounds.w, patch));
+            best = Some((overflow, pierced, woven, bounds.w, patch));
         }
     }
-    best.map(|(_, _, _, patch)| patch)
+    best.map(|(_, _, _, _, patch)| patch)
         .ok_or_else(|| "the reply's arrangement could not be placed".to_string())
 }
 
