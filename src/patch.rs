@@ -55,6 +55,11 @@ impl Manifest {
             let Some(shape) = board.shapes.get(index) else {
                 continue;
             };
+            // A connector has no place of its own: it follows the two things it joins. Laid out as a box
+            // it would be moved to a node of its own and drag its endpoints off the shapes they name.
+            if !shape.kind.is_closed() {
+                continue;
+            }
             let label = board
                 .bound_text(shape.id)
                 .map(|text| clip(&text.text, MANIFEST_LABEL_CHARS))
@@ -231,7 +236,7 @@ pub fn plan(
             }
         }
     }
-    let mut best: Option<(f32, f32, Patch)> = None;
+    let mut best: Option<(f32, usize, f32, Patch)> = None;
     for kind in kinds {
         let laid = ai::layout_mindmap(
             kind,
@@ -277,7 +282,8 @@ pub fn plan(
         // The layout sizes a node from a text tier, clamped to a readable range, so a 500 px element is
         // spaced as if it were 220 px and the real boxes overlap. The arrangement is the model's; the
         // spacing is ours: spread the placed elements until their real boxes clear each other.
-        spread(&mut placed_real, MAP_GAP);
+        untangle(&mut placed_real, &line_pairs(board));
+        spread(&mut placed_real, PATCH_CLEARANCE);
         moves.clear();
         let mut bounds: Option<Rect> = None;
         for (id, current, centre) in &placed_real {
@@ -325,20 +331,32 @@ pub fn plan(
             labels: labels.clone(),
             bounds,
         };
-        // Fitting first, then the narrowest: the layout cost is a width once there are no edges to cross.
-        let cost = if overflow > 0.5 { overflow } else { bounds.w };
-        if best.as_ref().is_none_or(|(best_overflow, best_cost, _)| {
-            (overflow > 0.5, cost) < (*best_overflow > 0.5, *best_cost)
-        }) {
-            best = Some((overflow, cost, patch));
+        // Fitting first; then a reading that does not weave the bound lines; then the narrowest. The
+        // crossings are counted at the placed centres, so a reading that fans its connectors apart wins
+        // over a tighter one that draws them across each other.
+        let woven = crossings_at(&placed_real, &line_pairs(board));
+        if best
+            .as_ref()
+            .is_none_or(|(best_overflow, best_woven, best_width, _)| {
+                (overflow > 0.5, woven, overflow, bounds.w)
+                    < (
+                        *best_overflow > 0.5,
+                        *best_woven,
+                        *best_overflow,
+                        *best_width,
+                    )
+            })
+        {
+            best = Some((overflow, woven, bounds.w, patch));
         }
     }
-    best.map(|(_, _, patch)| patch)
+    best.map(|(_, _, _, patch)| patch)
         .ok_or_else(|| "the reply's arrangement could not be placed".to_string())
 }
 
-/// Room left between two elements once the layout is spread, in logical pixels.
-const MAP_GAP: f32 = 32.0;
+/// Room left between two real boxes that the layout spaced too tightly, in logical pixels. The layout
+/// already leaves its own gap; adding a second one on top is what made a 32 px spacing read as 160.
+const PATCH_CLEARANCE: f32 = 2.0;
 
 /// The arrangement after `current` in the cycle: the next kind the rules allow for this tree, so a
 /// selection-scope answer can be re-drawn without asking the model again.
@@ -366,6 +384,129 @@ fn union(a: Rect, b: Rect) -> Rect {
         w: (a.x + a.w).max(b.x + b.w) - a.x.min(b.x),
         h: (a.y + a.h).max(b.y + b.h) - a.y.min(b.y),
     }
+}
+
+/// The connectors bound at both ends on this board, as the two ids they join.
+fn line_pairs(board: &Board) -> Vec<(u64, u64)> {
+    board
+        .shapes
+        .iter()
+        .filter(|shape| !shape.kind.is_closed())
+        .filter_map(|shape| Some((shape.attach[0]?.shape, shape.attach[1]?.shape)))
+        .collect()
+}
+
+/// Two bound connectors drawn across each other. The arrangement is the model's, but a weave is not what a
+/// reader asked for: swap the places of two elements at a time while that strictly lowers the count and
+/// does not make any two boxes overlap. Positions are permuted, never re-spaced, so the gaps stay the
+/// layout's.
+fn untangle(placed: &mut [(u64, Rect, [f32; 2])], pairs: &[(u64, u64)]) {
+    let mut best = crossings_at(placed, pairs);
+    if best == 0 {
+        return;
+    }
+    for _ in 0..placed.len().min(8) {
+        let mut improved = false;
+        for a in 0..placed.len() {
+            for b in a + 1..placed.len() {
+                let (ca, cb) = (placed[a].2, placed[b].2);
+                // A swap between different sizes can push a big box into a slot made for a small one,
+                // growing the result; equal boxes trade places without changing the footprint.
+                if (placed[a].1.w - placed[b].1.w).abs() > 0.5
+                    || (placed[a].1.h - placed[b].1.h).abs() > 0.5
+                {
+                    continue;
+                }
+                placed[a].2 = cb;
+                placed[b].2 = ca;
+                // A swap of two different sizes can make two boxes touch; undo it when it does.
+                if boxes_overlap(placed) {
+                    placed[a].2 = ca;
+                    placed[b].2 = cb;
+                    continue;
+                }
+                let now = crossings_at(placed, pairs);
+                if now < best {
+                    best = now;
+                    improved = true;
+                    if best == 0 {
+                        return;
+                    }
+                } else {
+                    placed[a].2 = ca;
+                    placed[b].2 = cb;
+                }
+            }
+        }
+        if !improved {
+            return;
+        }
+    }
+}
+
+/// Whether any two of the placed boxes share space, with each box where its centre puts it. The size is
+/// the element's own; the position is the one being tested, not where the element still is.
+fn boxes_overlap(placed: &[(u64, Rect, [f32; 2])]) -> bool {
+    let at = |index: usize| {
+        let (_, size, centre) = placed[index];
+        Rect {
+            x: centre[0] - size.w / 2.0,
+            y: centre[1] - size.h / 2.0,
+            w: size.w,
+            h: size.h,
+        }
+    };
+    for a in 0..placed.len() {
+        for b in a + 1..placed.len() {
+            let (one, two) = (at(a), at(b));
+            if one.x < two.x + two.w
+                && two.x < one.x + one.w
+                && one.y < two.y + two.h
+                && two.y < one.y + one.h
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// How many of `pairs` are drawn across each other at the placed centres.
+fn crossings_at(placed: &[(u64, Rect, [f32; 2])], pairs: &[(u64, u64)]) -> usize {
+    let centre = |id: u64| {
+        placed
+            .iter()
+            .find(|(named, _, _)| *named == id)
+            .map(|(_, _, at)| *at)
+    };
+    let mut count = 0;
+    for (index, (a, b)) in pairs.iter().enumerate() {
+        let (Some(one), Some(two)) = (centre(*a), centre(*b)) else {
+            continue;
+        };
+        for (c, d) in &pairs[index + 1..] {
+            if [*a, *b].contains(c) || [*a, *b].contains(d) {
+                continue;
+            }
+            let (Some(three), Some(four)) = (centre(*c), centre(*d)) else {
+                continue;
+            };
+            if segments_cross(one, two, three, four) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Whether two segments cross properly — the same test the map cost uses.
+fn segments_cross(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> bool {
+    let side = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let (d1, d2) = (side(a, b, c), side(a, b, d));
+    let (d3, d4) = (side(c, d, a), side(c, d, b));
+    (d1 > 0.0) != (d2 > 0.0) && (d3 > 0.0) != (d4 > 0.0)
 }
 
 /// Nudge the placed elements apart until their real boxes clear each other, keeping the order the layout
@@ -650,6 +791,63 @@ mod tests {
         .unwrap_err();
         assert!(why.contains("9"), "{why}");
         assert!(why.contains("does not hold"), "{why}");
+    }
+
+    /// `spread` exists because the layout sizes a node from a text tier, so a big element's real box can
+    /// overlap its neighbour's. It may not add spacing of its own: the layout already chose that, and a
+    /// second gap on top of it is what made a table look stretched.
+    #[test]
+    fn spreading_only_separates_boxes_that_touch() {
+        let box_ = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 60.0,
+        };
+        // Boxes ten apart: tight, but the layout chose it and they do not touch, so they stay.
+        let mut placed = vec![
+            (1, box_, [50.0, 30.0]),
+            (2, box_, [160.0, 30.0]),
+            (3, box_, [270.0, 30.0]),
+        ];
+        spread(&mut placed, PATCH_CLEARANCE);
+        assert_eq!(placed[1].2[0], 160.0);
+        assert_eq!(placed[2].2[0], 270.0);
+        // Two that overlap: separated by the clearance, not by a gap.
+        let mut placed = vec![(1, box_, [50.0, 30.0]), (2, box_, [90.0, 30.0])];
+        spread(&mut placed, PATCH_CLEARANCE);
+        let gap = placed[1].2[0] - placed[0].2[0] - 100.0;
+        assert!(
+            (gap - PATCH_CLEARANCE).abs() < 0.01,
+            "spread added {gap} where {PATCH_CLEARANCE} was asked"
+        );
+    }
+
+    /// A weaver is a reading a reader did not ask for: swapping two equal elements' places must beat a
+    /// layout that draws their bound lines across each other.
+    #[test]
+    fn untangling_permutes_places_without_respacing() {
+        let box_ = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 60.0,
+        };
+        // 1—2 and 3—4 are the bound pairs. 1 and 3 sit on the top row, 2 and 4 below them crossed over.
+        let mut placed = vec![
+            (1, box_, [50.0, 30.0]),
+            (3, box_, [250.0, 30.0]),
+            (2, box_, [250.0, 130.0]),
+            (4, box_, [50.0, 130.0]),
+        ];
+        let pairs = [(1, 2), (3, 4)];
+        assert_eq!(crossings_at(&placed, &pairs), 1);
+        untangle(&mut placed, &pairs);
+        assert_eq!(crossings_at(&placed, &pairs), 0);
+        // The set of places is only permuted, never re-spaced.
+        let mut xs: Vec<f32> = placed.iter().map(|(_, _, at)| at[0]).collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(xs, vec![50.0, 50.0, 250.0, 250.0]);
     }
 
     #[test]

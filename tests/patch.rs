@@ -133,12 +133,12 @@ fn the_manifest_names_the_shapes_and_their_labels() {
     ]);
     board.texts.push(label(7, "Decision", 10.0, 10.0));
     let manifest = Manifest::of(&board, &[ItemId::Shape(0), ItemId::Shape(1)]);
-    assert_eq!(manifest.entries.len(), 2);
+    // The arrow is a connector: it follows its ends, so it is not an arrangement target.
+    assert_eq!(manifest.entries.len(), 1);
     assert_eq!(manifest.entries[0].id, 7);
     assert_eq!(manifest.entries[0].kind, "diamond");
     assert_eq!(manifest.entries[0].label, "Decision");
-    assert_eq!(manifest.entries[1].kind, "arrow");
-    assert!(manifest.entries[1].label.is_empty());
+    assert!(!manifest.prompt().contains("#9"), "{}", manifest.prompt());
     assert!(manifest.prompt().contains("#7 | diamond | Decision"));
 }
 
@@ -200,4 +200,133 @@ fn the_patch_prompt_shows_how_the_marker_is_written() {
         prompt.contains("mermaid\n") && prompt.contains("mindmap"),
         "{prompt}"
     );
+}
+
+/// A reply that re-orders bound connectors' shapes must not weave them, and moving elements must not
+/// compound the layout's spacing: the field complaint was "gaps far too large, lines crossing".
+#[test]
+fn a_rearrangement_leaves_no_crossing_and_no_runaway_gap() {
+    // Ten closed shapes, which the rules read as a table: the layout spaces the cells itself, so a second
+    // push on top of that spacing is what made a 32 px gap read as 100.
+    let mut shapes = Vec::new();
+    for i in 0..10u64 {
+        let x = (i % 5) as f32 * 140.0;
+        let y = (i / 5) as f32 * 110.0;
+        shapes.push(shape(i + 1, ShapeKind::Rect, [x, y], [x + 100.0, y + 60.0]));
+    }
+    for (i, (a, b)) in [(1u64, 2u64), (6, 7)].iter().enumerate() {
+        let mut line = shape(20 + i as u64, ShapeKind::Line, [100.0, 30.0], [240.0, 30.0]);
+        line.attach = [
+            Some(Attachment {
+                shape: *a,
+                at: [1.0, 0.0],
+            }),
+            Some(Attachment {
+                shape: *b,
+                at: [-1.0, 0.0],
+            }),
+        ];
+        shapes.push(line);
+    }
+    let mut board = board(shapes);
+    for i in 1..=10u64 {
+        board.texts.push(label(i, &format!("R{i}"), 0.0, 0.0));
+    }
+    // The model's order interleaves the two bound pairs: 1—2 is drawn across 6—7.
+    let reply = "mindmap\n  #1 R1\n    #6 R6\n    #2 R2\n    #7 R7\n    #3 R3\n    #8 R8\n    #4 R4\n    #9 R9\n    #5 R5\n    #10 R10\n";
+    let parsed = sgraffito::ai::parse_diagram(reply).expect("parses");
+    let ids: Vec<ItemId> = (0..12).map(ItemId::Shape).collect();
+    let manifest = Manifest::of(&board, &ids);
+    // A connector is geometry, not an arrangement target.
+    assert!(
+        !manifest.prompt().contains("#20"),
+        "a line is in the manifest: {}",
+        manifest.prompt()
+    );
+    let frame = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 800.0,
+        h: 500.0,
+    };
+    let mut measure = |_: &str, _: f32, _: Option<f32>| (100.0f32, 60.0f32);
+    let patch = sgraffito::patch::plan(&parsed.tree, &manifest, &board, frame, None, &mut measure)
+        .expect("no plan");
+    let (after, _skip) = board.patched_preview(&patch.moves, &patch.labels);
+    assert_eq!(sgraffito::ai::crossings_of(&after), 0, "the lines weave");
+    let boxes: Vec<Rect> = (0..10)
+        .filter_map(|i| item_bounds(&after, ItemId::Shape(i)))
+        .collect();
+    // The spacing a reader sees is each box's nearest row or column neighbour, not the distance across
+    // the board: two boxes on a diagonal are not a pair anyone compares.
+    for a in 0..boxes.len() {
+        let mut nearest = f32::MAX;
+        for b in 0..boxes.len() {
+            if a == b {
+                continue;
+            }
+            let dx = (boxes[a].x - (boxes[b].x + boxes[b].w))
+                .max(boxes[b].x - (boxes[a].x + boxes[a].w))
+                .max(0.0);
+            let dy = (boxes[a].y - (boxes[b].y + boxes[b].h))
+                .max(boxes[b].y - (boxes[a].y + boxes[a].h))
+                .max(0.0);
+            let share_x =
+                boxes[a].x < boxes[b].x + boxes[b].w && boxes[b].x < boxes[a].x + boxes[a].w;
+            let share_y =
+                boxes[a].y < boxes[b].y + boxes[b].h && boxes[b].y < boxes[a].y + boxes[a].h;
+            let gap = if share_y {
+                dx
+            } else if share_x {
+                dy
+            } else {
+                continue;
+            };
+            nearest = nearest.min(gap);
+        }
+        // The layout's own cell spacing is the single gap; a connector given a cell of its own used to
+        // stretch this to 160, because a long thin line box becomes a whole column.
+        assert!(nearest <= 104.0, "box {a} sits {nearest} from everything");
+    }
+}
+
+/// A connector has no place of its own in an arrangement: it follows the two things it joins.
+#[test]
+fn a_connector_cannot_be_a_patch_target() {
+    let board = board(vec![
+        shape(1, ShapeKind::Rect, [0.0, 0.0], [80.0, 60.0]),
+        shape(2, ShapeKind::Rect, [200.0, 0.0], [280.0, 60.0]),
+        {
+            let mut line = shape(3, ShapeKind::Line, [80.0, 30.0], [200.0, 30.0]);
+            line.attach = [
+                Some(Attachment {
+                    shape: 1,
+                    at: [1.0, 0.0],
+                }),
+                Some(Attachment {
+                    shape: 2,
+                    at: [-1.0, 0.0],
+                }),
+            ];
+            line
+        },
+    ]);
+    let manifest = Manifest::of(
+        &board,
+        &[ItemId::Shape(0), ItemId::Shape(1), ItemId::Shape(2)],
+    );
+    assert!(!manifest.prompt().contains("#3"), "{}", manifest.prompt());
+    let parsed =
+        sgraffito::ai::parse_diagram("mindmap\n  #1 A\n    #3 Line").expect("the reply parses");
+    let measure = |_: &str, _: f32, _: Option<f32>| (80.0f32, 60.0f32);
+    let why = sgraffito::patch::plan(
+        &parsed.tree,
+        &manifest,
+        &board,
+        Rect::default(),
+        None,
+        &mut { measure },
+    )
+    .expect_err("a connector was accepted as a target");
+    assert!(why.contains('3'), "{why}");
 }

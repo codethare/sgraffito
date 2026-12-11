@@ -94,3 +94,27 @@ checks the committed board by id (`scripts/smoke-patch.sh` once landed).
 second set of failure messages, for edits this version does not perform); model-supplied coordinates (the model
 cannot know glyph widths, so the result would need clamping and would still look wrong); and keeping the
 existing "redraw the selection" behaviour with better placement (it was the reported problem).
+
+## Amendment: connectors ride along, and the layout's spacing is the only spacing
+
+Two field reports changed the shaping of a patch, and both were about *what a patch is allowed to own*.
+
+A **connector is not a patch target**. `Line`/`Arrow` used to enter the manifest like any other shape, so a reply
+could name one; the planner then gave it a node of its own and moved it by its box centre, which drags the end
+that is bound to nothing off the shape it was drawn to. A table containing two long thin lines also stretched out:
+those "cells" were as wide as the lines are long. The manifest now carries closed shapes only. A reply that names
+a line is refused with the same "which the selection does not hold" message, because to the planner it is not in
+the list. This is stricter than Excalidraw, where an arrow is a first-class element with its own `points`; here a
+connector's geometry *is* its two attachments, so it has nothing to arrange.
+
+**The layout's gap is the gap.** `spread` was called with the document's 32 px spacing on top of a layout that had
+already spaced the elements, so any pair the layout left at 32 (a table) or where a real box was larger than the
+text tier it was measured as came out one gap wider, and the extra compounded down a row. `spread` now enforces a
+2 px clearance only: it exists to stop two real boxes from touching when an element is much larger than the size
+the layout assumed, not to impose a distance the layout did not choose.
+
+**A weave is worth a swap.** Candidate kinds are scored `(fits, crossings, overflow, width)`, and before moving
+anything the planner permutes equal-sized elements' places while that strictly lowers the number of bound lines
+drawn across each other. Places are permuted, never re-spaced, so the spacing above is unaffected. Excalidraw has
+no equivalent: its `distributeElements` never re-orders, and an elbow arrow reroutes *around* what is in the way
+rather than moving the things it connects.

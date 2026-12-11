@@ -2752,7 +2752,7 @@ pub fn choose_layout(
 
 /// The edges that cross each other. Two edges that share a node meet there by design; any other pair that
 /// meets anywhere is a crossing the reader has to untangle.
-fn crossings_of(board: &Board) -> usize {
+pub fn crossings_of(board: &Board) -> usize {
     let lines: Vec<(&Shape, [u64; 2])> = board
         .shapes
         .iter()
