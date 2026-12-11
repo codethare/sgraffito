@@ -120,7 +120,7 @@ if ! grep -q "one of the elements listed" "$work/model.log"; then
     echo "work=$work"
     exit 1
 fi
-grep -q "1 | rect" "$work/model.log" || { echo "FAIL: no manifest in the request"; exit 1; }
+grep -q "#1 | rect" "$work/model.log" || { echo "FAIL: no manifest in the request"; exit 1; }
 python3 - "$board" <<'PY'
 import json, sys
 board = json.load(open(sys.argv[1]))["board"]

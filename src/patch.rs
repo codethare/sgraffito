@@ -93,8 +93,10 @@ impl Manifest {
     pub fn prompt(&self) -> String {
         let mut out = String::new();
         for entry in &self.entries {
+            // The marker is printed, not only described: the field reply mirrored this listing and wrote
+            // bare ids, then could name nothing. A list the rule disagrees with is a trap.
             out.push_str(&format!(
-                "{} | {} | {}\n",
+                "#{} | {} | {}\n",
                 entry.id, entry.kind, entry.label
             ));
         }
@@ -407,7 +409,8 @@ fn named_nodes(tree: &MindNode) -> Result<Vec<(u64, String)>, String> {
             Some((id, label)) => out.push((id, label.trim().to_string())),
             None => {
                 return Err(format!(
-                    "the reply named a node without an element id: '{}'",
+                    "the reply named a node without an element id: '{}' — every node's text must begin \
+                     with `#<id> `, an id from the list it was given",
                     node.text.trim()
                 ));
             }
@@ -520,9 +523,9 @@ mod tests {
         assert_eq!(manifest.entries.len(), 2);
         assert_eq!(manifest.entries[0].id, 1);
         assert_eq!(manifest.entries[0].kind, "rect");
-        assert!(manifest.prompt().starts_with("1 | rect | "));
+        assert!(manifest.prompt().starts_with("#1 | rect | "));
         // A shape with no label still gets its line; the label is the empty string.
-        assert!(manifest.prompt().contains("2 | rect | \n"));
+        assert!(manifest.prompt().contains("#2 | rect | \n"));
     }
 
     #[test]

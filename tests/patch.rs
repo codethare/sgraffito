@@ -1,7 +1,7 @@
 //! A patch: the element manifest a selection request carries, the arrangement it plans, and the change
 //! it makes on the board — moves and label rewrites, with the lines bound to them following.
 
-use sgraffito::canvas::{Attachment, Board, ItemId, Shape, ShapeKind, TextItem, item_bounds};
+use sgraffito::canvas::{Attachment, Board, ItemId, Rect, Shape, ShapeKind, TextItem, item_bounds};
 use sgraffito::patch::Manifest;
 
 fn shape(id: u64, kind: ShapeKind, from: [f32; 2], to: [f32; 2]) -> Shape {
@@ -139,7 +139,7 @@ fn the_manifest_names_the_shapes_and_their_labels() {
     assert_eq!(manifest.entries[0].label, "Decision");
     assert_eq!(manifest.entries[1].kind, "arrow");
     assert!(manifest.entries[1].label.is_empty());
-    assert!(manifest.prompt().contains("7 | diamond | Decision"));
+    assert!(manifest.prompt().contains("#7 | diamond | Decision"));
 }
 
 #[test]
@@ -156,4 +156,48 @@ fn a_long_label_is_clipped_and_says_so() {
     assert!(label.ends_with('…'));
     // A note is not a patch target, and neither is a free text: they have no stable id to name.
     assert!(Manifest::of(&board, &[ItemId::Text(0)]).entries.is_empty());
+}
+
+/// The reply that interrupted a rearrangement in the field: the model wrote Mermaid's own node ids
+/// (`n361`) instead of the `#<id>` handles, so no element could be named. The parser stays strict; what
+/// must change is that the manifest and the refusal both teach the shape it should have used.
+#[test]
+fn the_field_reply_is_refused_and_the_refusal_teaches_the_shape() {
+    let reply = "mindmap\n  n361\n    n362";
+
+    let parsed = sgraffito::ai::parse_diagram(reply).expect("the reply parses");
+    let board = board(vec![
+        shape(361, ShapeKind::Rect, [0.0, 0.0], [80.0, 60.0]),
+        shape(362, ShapeKind::Rect, [200.0, 0.0], [280.0, 60.0]),
+    ]);
+    let manifest = Manifest::of(&board, &[ItemId::Shape(0), ItemId::Shape(1)]);
+    let mut measure = |_: &str, _: f32, _: Option<f32>| (80.0f32, 60.0f32);
+    let why = sgraffito::patch::plan(
+        &parsed.tree,
+        &manifest,
+        &board,
+        Rect::default(),
+        None,
+        &mut measure,
+    )
+    .expect_err("no element can be named");
+    assert!(why.contains("n361"), "the node is not named: {why}");
+    // The refusal names the shape the model should have written, not only that it wrote the wrong one.
+    assert!(
+        why.contains("#<id>"),
+        "the refusal does not teach the shape: {why}"
+    );
+    // The lines the model reads carry that same marker, so the list and the rule agree.
+    let listed = manifest.prompt();
+    assert!(listed.contains("#361 | rect"), "{listed}");
+}
+
+/// A rule with no example is what the field reply misread.
+#[test]
+fn the_patch_prompt_shows_how_the_marker_is_written() {
+    let prompt = sgraffito::ai::PATCH_PROMPT;
+    assert!(
+        prompt.contains("mermaid\n") && prompt.contains("mindmap"),
+        "{prompt}"
+    );
 }

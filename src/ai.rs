@@ -65,7 +65,17 @@ Do not give coordinates. The arrangement is computed from what you write. A mind
 arrangement on a comment line after the first word, as usual:
   %% sgraffito layout: radial | tree | tree-down | fishbone | compare | grid
 
-The elements, one per line, as `id | kind | label`:
+The elements, one per line, as `#id | kind | label`. The marker is part of the line, and part of every
+node's text; copy it as written.
+
+For example, for elements 7 (rect, Sensors) and 8 (rect, Camera), a reply that hangs the camera under
+the sensors:
+```mermaid
+mindmap
+  #7 Sensors
+    #8 Camera
+```
+A rearrangement may answer with `flowchart LR`/`TD` instead; the marker sits inside each node's label.
 ";
 
 /// The longest prompt that is sent, in bytes. A prompt this long is a paste accident, not a request.
