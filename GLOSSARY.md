@@ -54,3 +54,27 @@ end can name it.
 **Gap**:
 The space `space` leaves between adjacent **Closed Shapes** of a **Selection**.
 _Avoid_: margin, padding, inset
+
+**Reply**:
+What the assistant answers with: prose, then at most one fenced diagram block. The block is the part the board
+can act on.
+_Avoid_: response, answer, message
+
+**Target**:
+What a **Reply**'s block is applied to: new elements on a board, or the existing elements a **Selection** holds.
+_Avoid_: mode, scope (that is which panel is looking), sink
+
+**Element manifest**:
+The list a request carries of the elements a **Selection** holds — their id, kind and label — which is how a
+**Reply** names them. Captured when the request is sent.
+_Avoid_: inventory, list, context
+
+**Patch**:
+A **Reply** aimed at existing elements: it moves them into an arrangement and rewrites their labels, and
+creates and deletes nothing.
+_Avoid_: diff, edit, update
+
+**Frame**:
+The bounding box a **Selection** occupied when a request was sent. A **Patch** starts inside it and may grow
+along one axis when the arrangement cannot fit.
+_Avoid_: bounds, region, viewport
