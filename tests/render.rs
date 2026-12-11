@@ -1,7 +1,8 @@
 use sgraffito::canvas::{
-    Backdrop, Board, BoardRow, Doc, ERASER_THRESHOLD, ItemId, Note, Overlay, PALETTE, Rect,
-    Selection, Shape, ShapeKind, Stroke, TextBuffer, TextItem, TextOverlay, Tool, Toolbar,
-    ToolbarAction, Transform, View, selection_frame, selection_frame_with,
+    Backdrop, Board, BoardRow, CardControl, CardHint, CardView, Doc, ERASER_THRESHOLD, ItemId,
+    Note, Overlay, PALETTE, Rect, Selection, Shape, ShapeKind, Stroke, TextBuffer, TextItem,
+    TextOverlay, Tool, Toolbar, ToolbarAction, Transform, View, selection_frame,
+    selection_frame_with,
 };
 use sgraffito::render::{
     DAMAGE_SLACK, DamageRegion, FrameCache, Markup, Renderer, Screen, action_card_bounds,
@@ -484,6 +485,7 @@ fn toolbar(tool: Tool, color: &'static str, size: f32, hover: Option<ToolbarActi
         can_redo: false,
         can_duplicate: false,
         can_space: false,
+        card: None,
         ai_working: false,
         ai_attention: sgraffito::ai::Attention::Idle,
         roundness: false,
@@ -2625,6 +2627,7 @@ fn a_row_of_the_panel_can_be_clicked_with_the_pointer_on_the_block_that_opened_i
         can_redo: false,
         can_duplicate: false,
         can_space: false,
+        card: None,
         ai_working: false,
         ai_attention: sgraffito::ai::Attention::Idle,
         roundness: false,
@@ -5081,6 +5084,7 @@ fn ai_toolbar() -> Toolbar {
         can_redo: false,
         can_duplicate: false,
         can_space: false,
+        card: None,
         ai_working: false,
         ai_attention: sgraffito::ai::Attention::Idle,
         roundness: true,
@@ -6024,5 +6028,232 @@ fn the_ai_block_carries_a_stop_control_while_a_request_runs() {
     assert!(
         opens_while_running > 0,
         "the rest of the block still opens the drawer, which is where the AI row is"
+    );
+}
+
+// --- the selection card's arrival and its hints -----------------------------------------------
+
+/// A frame of the bottom card alone, at the given progress and hint.
+fn card_frame(w: u32, h: u32, card: CardView) -> Vec<u8> {
+    let mut buf = buffer(w, h);
+    let mut rail = toolbar(Tool::Selection, PALETTE[0], 3.0, None);
+    rail.card = Some(card);
+    let overlay = Overlay {
+        toolbar: Some(rail),
+        ..Default::default()
+    };
+    frame(&mut buf, w, h, &Board::default(), &overlay, None);
+    buf
+}
+
+/// The box the card's own labels occupy: opaque ink only, so the scrim and the plate's shadow are
+/// left out and what is measured is the words the growing plates have uncovered.
+fn label_band(buf: &[u8], w: u32, size: (f32, f32)) -> (u32, u32, f32) {
+    let card = action_card_bounds(size);
+    let (y0, y1) = ((card.y + 2.0) as u32, (card.y + card.h - 2.0) as u32);
+    // Only the card's own columns: the rail's blocks run down the same rows on the left.
+    let (x0, x1) = ((card.x - 2.0) as u32, (card.x + card.w + 2.0) as u32);
+    let (mut lo, mut hi) = (w, 0);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if alpha(buf, w, x, y) == 255 {
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+        }
+    }
+    assert!(lo <= hi, "the card wrote nothing");
+    (lo, hi, (lo as f32 + hi as f32) / 2.0)
+}
+
+#[test]
+fn the_card_opens_from_the_middle_out() {
+    let (w, h) = (800u32, 600u32);
+    let size = (w as f32, h as f32);
+    let resting = card_frame(
+        w,
+        h,
+        CardView {
+            grow: 1.0,
+            hint: None,
+        },
+    );
+    let half = card_frame(
+        w,
+        h,
+        CardView {
+            grow: 0.5,
+            hint: None,
+        },
+    );
+    let (r0, r1, r_mid) = label_band(&resting, w, size);
+    let (h0, h1, h_mid) = label_band(&half, w, size);
+    // Halfway open, the outer plates have not reached their labels yet, so the words are narrower —
+    // and they are the middle ones, so the box sits on the same centre column.
+    assert!(
+        h1 - h0 < (r1 - r0) * 4 / 5,
+        "a half-open card writes {} px of label, at rest {}",
+        h1 - h0,
+        r1 - r0
+    );
+    assert!(
+        h0 >= r0 && h1 <= r1,
+        "the opening uncovered a label outside the settled card"
+    );
+    assert!(
+        (h_mid - r_mid).abs() < 12.0,
+        "the card opened off centre: {} against {}",
+        h_mid,
+        r_mid
+    );
+    // Resting, the words sit inside the plate the layout names, not on its edge.
+    let card = action_card_bounds(size);
+    assert!(r0 as f32 >= card.x && r1 as f32 <= card.x + card.w);
+    assert!((r_mid - size.0 / 2.0).abs() < 2.0);
+}
+
+#[test]
+fn a_card_is_only_painted_when_the_frame_says_there_is_one() {
+    let (w, h) = (800u32, 600u32);
+    let size = (w as f32, h as f32);
+    // A selection with no card in the rail: the selection frame draws, the card does not.
+    let mut buf = buffer(w, h);
+    let overlay = Overlay {
+        toolbar: Some(toolbar(Tool::Selection, PALETTE[0], 3.0, None)),
+        ..Default::default()
+    };
+    frame(&mut buf, w, h, &Board::default(), &overlay, None);
+    let card = action_card_bounds(size);
+    let mut painted = 0;
+    for y in (card.y as u32 + 4)..((card.y + card.h) as u32 - 4) {
+        for x in (card.x as u32 + 4)..((card.x + card.w) as u32 - 4) {
+            if content(&buf, w, x, y) {
+                painted += 1;
+            }
+        }
+    }
+    assert_eq!(painted, 0, "a card with no CardView painted");
+}
+
+#[test]
+fn a_resting_pointer_says_what_a_control_does() {
+    let (w, h) = (800u32, 600u32);
+    let size = (w as f32, h as f32);
+    let mut renderer = Renderer::new();
+    let pill = renderer.card_hint_bounds(size, CardControl::Space);
+    let inside = |buf: &[u8]| {
+        let mut painted = 0;
+        for y in (pill.y as u32 + 3)..((pill.y + pill.h) as u32 - 3) {
+            for x in (pill.x as u32 + 3)..((pill.x + pill.w) as u32 - 3) {
+                if content(buf, w, x, y) {
+                    painted += 1;
+                }
+            }
+        }
+        painted
+    };
+    let resting = card_frame(
+        w,
+        h,
+        CardView {
+            grow: 1.0,
+            hint: None,
+        },
+    );
+    let hinted = card_frame(
+        w,
+        h,
+        CardView {
+            grow: 1.0,
+            hint: Some(CardHint {
+                control: CardControl::Space,
+                grow: 1.0,
+            }),
+        },
+    );
+    // The pill sits above the card, so the card alone leaves its box empty.
+    assert_eq!(inside(&resting), 0, "a hint was painted with no pointer");
+    assert!(
+        inside(&hinted) > 20,
+        "the pill painted {}, which is not a word",
+        inside(&hinted)
+    );
+    // It is uncovered from its left edge, so a pill a third open has nothing past that edge.
+    let opening = card_frame(
+        w,
+        h,
+        CardView {
+            grow: 1.0,
+            hint: Some(CardHint {
+                control: CardControl::Space,
+                grow: 0.35,
+            }),
+        },
+    );
+    let edge = (pill.x + pill.w * 0.35) as u32 + 2;
+    for y in (pill.y as u32)..((pill.y + pill.h) as u32) {
+        for x in edge..(pill.x + pill.w) as u32 {
+            assert!(
+                !content(&opening, w, x, y),
+                "the hint was painted past its open edge at {x},{y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cached_frame_with_damage_still_paints_the_hint() {
+    let (w, h) = (800u32, 600u32);
+    let size = (w as f32, h as f32);
+    let mut renderer = Renderer::new();
+    let mut cache = FrameCache::default();
+    let mut buf = buffer(w, h);
+    let mut rail = toolbar(Tool::Selection, PALETTE[0], 3.0, None);
+    let pill = renderer.card_hint_bounds(size, CardControl::Space);
+    // The first frame is the hint a few pixels open, exactly as the daemon draws the frame the
+    // pointer lands on; the second is the same card with the hint fully open, damaged to the pill.
+    for (grow, damage) in [
+        (
+            0.03f32,
+            Some(action_card_bounds(size).union(Rect { w: 2.0, ..pill })),
+        ),
+        (1.0, Some(action_card_bounds(size).union(pill))),
+    ] {
+        rail.card = Some(CardView {
+            grow: 1.0,
+            hint: Some(CardHint {
+                control: CardControl::Space,
+                grow,
+            }),
+        });
+        let overlay = Overlay {
+            toolbar: Some(rail.clone()),
+            ..Default::default()
+        };
+        renderer.render_with_cache(
+            &mut buf,
+            w,
+            h,
+            1.0,
+            1.0,
+            View::default(),
+            &Board::default(),
+            &overlay,
+            damage,
+            &mut cache,
+            &[],
+        );
+    }
+    let mut painted = 0;
+    for y in (pill.y as u32 + 3)..((pill.y + pill.h) as u32 - 3) {
+        for x in (pill.x as u32 + 3)..((pill.x + pill.w) as u32 - 3) {
+            if alpha(&buf, w, x, y) > SCRIM {
+                painted += 1;
+            }
+        }
+    }
+    assert!(
+        painted > 20,
+        "the second frame painted {painted} hint pixels"
     );
 }

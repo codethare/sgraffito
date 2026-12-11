@@ -55,6 +55,15 @@ end can name it.
 The space `space` leaves between adjacent **Closed Shapes** of a **Selection**.
 _Avoid_: margin, padding, inset
 
+**Card**:
+The controls a **Selection** puts on the canvas: `edit`, `duplicate`, `space`, `move to board` and `ai`. It
+is present exactly while a selection is held, and it folds away when one is given up.
+_Avoid_: toolbar, action bar, menu
+
+**Hint**:
+A one-line description of what a **Card** control does, opened by a pointer that rests on it.
+_Avoid_: tooltip, tooltip text
+
 **Background Reply**:
 A **Reply** still arriving for the conversation that asked, while the panel is closed or showing another one.
 It is never cancelled by looking elsewhere; it lands only when its conversation is opened.

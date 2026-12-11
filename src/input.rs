@@ -33,8 +33,9 @@ use crate::app::{
     read_image, read_selection, text_mime, uri_mime, uri_path,
 };
 use crate::canvas::{
-    Board, Caret, ERASER_THRESHOLD, Palette, Rect, SELECT_HANDLE_HIT, ShapeKind, Stroke, Target,
-    TextBuffer, ZOOM_STEP, constrained_drag, grab_at, selected_linear, selection_frame_with,
+    Board, CardControl, Caret, ERASER_THRESHOLD, Palette, Rect, SELECT_HANDLE_HIT, ShapeKind,
+    Stroke, Target, TextBuffer, ZOOM_STEP, constrained_drag, grab_at, selected_linear,
+    selection_frame_with,
 };
 use crate::render::{
     action_card_ai_bounds, action_card_bounds, action_card_duplicate_bounds,
@@ -753,6 +754,7 @@ impl PointerHandler for App {
                     // change while the pointer is inside reuses it.
                     self.cursor_serial = Some(serial);
                     self.update_toolbar_hover(&key, x, y);
+                    self.update_card_hover(&key, x, y);
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                     self.pointer_press(&key, x, y)
@@ -779,6 +781,7 @@ impl PointerHandler for App {
                     self.end_pan();
                     self.pinch_end();
                     self.set_toolbar_hover(None);
+                    self.set_card_hover(key, None);
                     self.hover_palette(None);
                     self.pointer_over_toolbar = false;
                     // The tool shape must not follow the pointer onto another client's surface,
@@ -1451,7 +1454,10 @@ impl App {
         // The toolbar is not drawing area: a drag passing over it neither draws under it nor
         // leaves the eraser marker on it, and the pointer takes the toolbar's own shape there.
         let over_toolbar = self.update_toolbar_hover(key, x, y);
-        if over_toolbar {
+        // The selection card is interface too: a resting pointer opens its hint, and a drag passing
+        // over it does not draw under it.
+        let over_card = self.update_card_hover(key, x, y);
+        if over_toolbar || over_card {
             if let Some(out) = self.outputs.get_mut(key)
                 && out.overlay.eraser.take().is_some()
             {
@@ -1534,6 +1540,32 @@ impl App {
         // Only the transient overlay moved, so the next frame can damage just its box.
         out.transient_dirty = true;
         self.dirty = true;
+    }
+
+    /// The card's control under a pointer position, in logical pixels, or `None` when there is no
+    /// card on this output. The rects are the settled ones: a card mid-open is already where its
+    /// controls will be.
+    fn card_hit(&self, key: &u32, x: f32, y: f32) -> Option<CardControl> {
+        let size = self.output_size(*key)?;
+        self.outputs.get(key)?.overlay.toolbar.as_ref()?.card?;
+        [
+            (CardControl::Edit, action_card_edit_bounds(size)),
+            (CardControl::Duplicate, action_card_duplicate_bounds(size)),
+            (CardControl::Space, action_card_space_bounds(size)),
+            (CardControl::Move, action_card_move_bounds(size)),
+            (CardControl::Ai, action_card_ai_bounds(size)),
+        ]
+        .into_iter()
+        .find(|(_, rect)| rect.contains(x, y))
+        .map(|(control, _)| control)
+    }
+
+    /// Track the card's control under the pointer. Resting on one opens its hint, which is the card
+    /// saying what a one-word control does; leaving it folds the hint back on the rail's clock.
+    fn update_card_hover(&mut self, key: &u32, x: f32, y: f32) -> bool {
+        let hover = self.card_hit(key, x, y);
+        self.set_card_hover(*key, hover);
+        hover.is_some()
     }
 
     /// Track the block of the toolbar under the pointer. The block stretches to say what it

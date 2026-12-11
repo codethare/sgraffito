@@ -41,13 +41,13 @@ use wayland_client::{
 };
 
 use crate::canvas::{
-    Attachment, Backdrop, Board, BoardEdit, BoardRow, Doc, ERASER_THRESHOLD, Gesture, Grab, Handle,
-    ItemId, LinearHandle, LiveConnector, Motion, Note, Overlay, PEN_WIDTH_MAX, PEN_WIDTH_MIN,
-    PEN_WIDTH_STEP, Palette, Press, Rect, SNAP_RADIUS, Search, Selection, Shape, ShapeKind,
-    TEXT_SIZE_MAX, TEXT_SIZE_MIN, TEXT_SIZE_STEP, Target, TextBuffer, TextItem, TextOverlay,
-    Toolbar, Transform, View, ZOOM_STEP, Zoom, date_stamp, link_source, marquee_select, note_drag,
-    nudge_delta, selected_linear, selection_bounds, selection_frame, selection_frame_with,
-    selection_press_linear, snap_square, stepped_size,
+    Attachment, Backdrop, Board, BoardEdit, BoardRow, CardControl, CardHint, CardView, Doc,
+    ERASER_THRESHOLD, Gesture, Grab, Handle, ItemId, LinearHandle, LiveConnector, Motion, Note,
+    Overlay, PEN_WIDTH_MAX, PEN_WIDTH_MIN, PEN_WIDTH_STEP, Palette, Press, Rect, SNAP_RADIUS,
+    Search, Selection, Shape, ShapeKind, TEXT_SIZE_MAX, TEXT_SIZE_MIN, TEXT_SIZE_STEP, Target,
+    TextBuffer, TextItem, TextOverlay, Toolbar, Transform, View, ZOOM_STEP, Zoom, date_stamp,
+    link_source, marquee_select, note_drag, nudge_delta, selected_linear, selection_bounds,
+    selection_frame, selection_frame_with, selection_press_linear, snap_square, stepped_size,
 };
 
 pub use crate::canvas::{Tool, ToolbarAction};
@@ -344,6 +344,15 @@ pub struct Output {
     /// because it is not part of where the view *is*: the view is what every frame and every press
     /// reads, and this is only what the loop owes the next frames of animation.
     zoom: Option<Zoom>,
+    /// When the selection card appeared on this output, and when it was given up: the card opens on
+    /// the rail's spring and folds back on its clock, so a selection made and dropped in one gesture
+    /// still reads as a thing that came and went.
+    card_since: Option<Instant>,
+    card_fold: Option<Instant>,
+    /// The control the pointer rests on in the card, with the clock its hint opened on, and the hint
+    /// the pointer has just left, which folds back over the same `TOOLBAR_ANIM`.
+    card_hover: Option<(CardControl, Instant)>,
+    card_hint_fold: Option<(CardControl, Instant)>,
     cache: FrameCache,
 }
 
@@ -1040,6 +1049,10 @@ impl App {
                 motion_from: None,
                 motion_at: None,
                 zoom: None,
+                card_since: None,
+                card_fold: None,
+                card_hover: None,
+                card_hint_fold: None,
                 cache: FrameCache::default(),
             },
         );
@@ -1202,6 +1215,7 @@ impl App {
                     }),
                     ai_working: self.ai.streaming(),
                     ai_attention: self.ai.attention(),
+                    card: self.card_view(key, now, closing),
                     roundness: self.roundness,
                     fill: self.fill_idx,
                     open: open_palette,
@@ -3654,6 +3668,127 @@ impl App {
         }
     }
 
+    /// Start, keep and end each output's card clock. The card is a property of the selection, which
+    /// changes from a dozen places (a press, a key, an AI commit, an undo), so the clock is read off
+    /// the selection once a frame rather than set by every one of them.
+    fn tick_cards(&mut self, now: Instant) {
+        let keys: Vec<u32> = self.outputs.keys().copied().collect();
+        // A fold that has landed still owes one frame: the frame that stops drawing the card is the
+        // one that paints over it, and `animating` is already false by then.
+        let mut landed = false;
+        for key in keys {
+            let Some(out) = self.outputs.get_mut(&key) else {
+                continue;
+            };
+            let held = out
+                .overlay
+                .selection
+                .as_ref()
+                .is_some_and(|selection| !selection.items.is_empty());
+            if held {
+                if out.card_since.is_none() {
+                    out.card_since = Some(now);
+                }
+                out.card_fold = None;
+            } else if out.card_since.take().is_some() {
+                out.card_fold = Some(now);
+                // The card is going: a hint inside it has nothing left to point at, and the whole
+                // card is folding back rather than the pill alone.
+                out.card_hover = None;
+                out.card_hint_fold = None;
+            } else if out.card_fold.is_some_and(|since| !fold_moving(since, now)) {
+                // Landed: forgotten, so the next selection opens a card rather than resuming a fold.
+                out.card_fold = None;
+                landed = true;
+            }
+            if out
+                .card_hint_fold
+                .is_some_and(|(_, since)| !fold_moving(since, now))
+            {
+                out.card_hint_fold = None;
+                landed = true;
+            }
+        }
+        if landed {
+            self.refresh_toolbar_hover();
+        }
+    }
+
+    /// The box the selection card occupies on one output this frame, hint included, or `None` when
+    /// there is no card to repaint. Screen-space, like the card itself.
+    fn card_damage(&mut self, key: u32) -> Option<Rect> {
+        let (w, h) = self.output_size(key)?;
+        let card = self
+            .outputs
+            .get(&key)?
+            .overlay
+            .toolbar
+            .as_ref()
+            .and_then(|toolbar| toolbar.card)?;
+        let mut box_ = action_card_bounds((w, h)).grown(2.0);
+        if let Some(hint) = card.hint {
+            box_ = box_.union(
+                self.renderer
+                    .card_hint_bounds((w, h), hint.control)
+                    .grown(2.0),
+            );
+        }
+        Some(box_)
+    }
+
+    /// The card one output draws this frame, or `None` when it holds nothing and its last card has
+    /// finished folding. `closing` is false for the rail a press reads, which never carries a card on
+    /// its way out: the card that answers a press is the live one.
+    fn card_view(&self, key: u32, now: Instant, closing: bool) -> Option<CardView> {
+        let out = self.outputs.get(&key)?;
+        let held = out
+            .overlay
+            .selection
+            .as_ref()
+            .is_some_and(|selection| !selection.items.is_empty());
+        let grow = if held {
+            hover_grow(out.card_since, now)
+        } else if closing {
+            let since = out.card_fold?;
+            fold_grow(Some(since), now)
+        } else {
+            return None;
+        };
+        let hint = match out.card_hover {
+            Some((control, since)) => Some(CardHint {
+                control,
+                grow: hover_grow(Some(since), now),
+            }),
+            None => out
+                .card_hint_fold
+                .filter(|_| closing)
+                .map(|(control, since)| CardHint {
+                    control,
+                    grow: fold_grow(Some(since), now),
+                }),
+        };
+        Some(CardView { grow, hint })
+    }
+
+    /// Move the card's hint to the control under the pointer, or off the card. The control the
+    /// pointer has just left keeps its pill for one `TOOLBAR_ANIM` while it folds back, as a block
+    /// keeps its capsule.
+    pub(crate) fn set_card_hover(&mut self, key: u32, hover: Option<CardControl>) {
+        let Some(out) = self.outputs.get_mut(&key) else {
+            return;
+        };
+        let now = Instant::now();
+        let current = out.card_hover.map(|(control, _)| control);
+        if current == hover {
+            return;
+        }
+        if let Some(left) = current {
+            out.card_hint_fold = Some((left, now));
+        }
+        out.card_hover = hover.map(|control| (control, now));
+        self.refresh_toolbar_hover();
+    }
+
     /// Whether a pop-out is still opening — or still folding back — and so whether the loop has to
     /// come back for the next frame of it.
     fn animating(&self) -> bool {
@@ -3674,6 +3809,15 @@ impl App {
                 .ai_hover_since
                 .is_some_and(|started| now.saturating_duration_since(started) < TOOLBAR_ANIM)
             || zoom_in_flight(self.outputs.values().map(|out| out.zoom))
+            || self.outputs.values().any(|out| {
+                let settled = |started: Instant| now.saturating_duration_since(started) < TOOLBAR_ANIM;
+                out.card_since.is_some_and(settled)
+                    || out.card_fold.is_some_and(|since| fold_moving(since, now))
+                    || out.card_hover.is_some_and(|(_, since)| settled(since))
+                    || out
+                        .card_hint_fold
+                        .is_some_and(|(_, since)| fold_moving(since, now))
+            })
             || self.outputs.values().any(|out| out.motion.quality() < 1.0)
             // A surface folding back is still owed its frames; the AI card's own fold is a clock of
             // the card and is counted in `ai_arriving`.
@@ -6286,6 +6430,8 @@ impl App {
         // A fold whose spring has come home is forgotten before the loop decides whether it owes
         // another frame: the frame that paints the surface gone is this one.
         self.settle_folds(now);
+        // A selection that appeared or went since the last frame starts or ends its card's clock.
+        self.tick_cards(now);
         // The rail is the only thing that animates, and a frame of it is a localized repaint.
         if self.animating() {
             self.refresh_toolbar_hover();
@@ -6469,6 +6615,9 @@ impl App {
 
     fn draw_output(&mut self, key: &u32) {
         let (format, swap) = self.shm_format();
+        // The card's damage box needs the renderer to measure a hint, and the output is borrowed for
+        // the rest of this frame; the box is the same whether the card is opening, resting or folding.
+        let card_damage = self.card_damage(*key);
         let Some(out) = self.outputs.get_mut(key) else {
             return;
         };
@@ -6555,13 +6704,11 @@ impl App {
             (Some(a), Some(b)) => Some(a.union(selection_bounds(view.screen_rect(b), handle_hit))),
             (a, b) => a.or(b.map(|b| selection_bounds(view.screen_rect(b), handle_hit))),
         };
-        // The action card exists exactly while a selection does, so its box joins the transient
-        // damage and the frame that removes it paints over the card and its shadow.
-        let transient = if out.overlay.selection.is_some() {
-            let button = action_card_bounds((w as f32, h as f32)).grown(2.0);
-            Some(transient.map_or(button, |box_| box_.union(button)))
-        } else {
-            transient
+        // The action card outlives the selection by one fold, so its box follows the card the frame
+        // draws rather than the selection: the frame that removes it paints over it and its shadow.
+        let transient = match card_damage {
+            Some(button) => Some(transient.map_or(button, |box_| box_.union(button))),
+            None => transient,
         };
         // The AI panel is screen-space interface: its box joins the transient damage so the frame that
         // closes it repaints every pixel it covered, and a frame that only changes the transcript

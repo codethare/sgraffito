@@ -4739,6 +4739,50 @@ pub struct BoardEdit {
     pub grow: f32,
 }
 
+/// The controls of the selection card, in the order they sit along it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardControl {
+    Edit,
+    Duplicate,
+    Space,
+    Move,
+    Ai,
+}
+
+impl CardControl {
+    /// What the control does, in the voice the rail's captions use: a pointer resting on it says
+    /// this above the card. The control's own name is already on it, so the hint says the verb.
+    pub fn hint(self) -> &'static str {
+        match self {
+            CardControl::Edit => "points",
+            CardControl::Duplicate => "copy",
+            CardControl::Space => "even gaps",
+            CardControl::Move => "other board",
+            CardControl::Ai => "ask",
+        }
+    }
+}
+
+/// The pill one control's hint is written in: where it settles, and how far it has opened. The
+/// card's controls are words already, so a resting pointer adds the description a word cannot hold.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CardHint {
+    pub control: CardControl,
+    /// 0 to 1: the pill grows from its left edge on the same spring a block's capsule does, and a
+    /// pill the pointer has left folds back on the same clock.
+    pub grow: f32,
+}
+
+/// The selection card as one frame draws it. A card is only ever here while a selection is held,
+/// or while the one just released is folding back over `TOOLBAR_ANIM`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CardView {
+    /// 0 to 1: the card opens from a sliver at the bottom centre, its plates growing about their
+    /// own centres and their labels uncovered as the edges pass over them.
+    pub grow: f32,
+    pub hint: Option<CardHint>,
+}
+
 /// What the edit-mode toolbar shows: the active tool, the active colour, the active size in
 /// logical pixels, and the block the pointer is on, if any.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -4797,6 +4841,9 @@ pub struct Toolbar {
     /// Whether the selection holds at least two closed shapes or notes, which is what `space` needs
     /// to leave a gap between.
     pub can_space: bool,
+    /// The selection card and the hint a resting pointer opens on it, as this frame draws them.
+    /// `None` is no card: either nothing is held, or the one just dismissed has finished folding.
+    pub card: Option<CardView>,
     /// Whether an AI request is in flight, which is what makes the rail's AI block carry a stop control.
     pub ai_working: bool,
     /// What that block has to say while the panel is closed.

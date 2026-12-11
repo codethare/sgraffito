@@ -57,6 +57,7 @@ fn config_paints_the_palette_and_the_note_border() {
             can_redo: false,
             can_duplicate: false,
             can_space: false,
+            card: None,
             ai_working: false,
             ai_attention: sgraffito::ai::Attention::Idle,
             roundness: false,

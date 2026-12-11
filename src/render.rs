@@ -20,10 +20,10 @@ use wayland_client::protocol::wl_shm::Format;
 
 use crate::ai::burst_label;
 use crate::canvas::{
-    AiButton, AiView, Backdrop, Board, GRID_SPACING, Handle, ItemId, LINEAR_MIDPOINT,
-    LiveConnector, NOTE_DATE_SIZE, NOTE_RADIUS, Note, Overlay, Palette, Rect, SELECT_HANDLE,
-    SELECT_ROTATE_GAP, Shape, ShapeKind, Stroke, TextItem, TextOverlay, Tool, Toolbar,
-    ToolbarAction, View, note_ink, parse_hex, rect_of, rotate_handle, selected_linear,
+    AiButton, AiView, Backdrop, Board, CardControl, CardHint, CardView, GRID_SPACING, Handle,
+    ItemId, LINEAR_MIDPOINT, LiveConnector, NOTE_DATE_SIZE, NOTE_RADIUS, Note, Overlay, Palette,
+    Rect, SELECT_HANDLE, SELECT_ROTATE_GAP, Shape, ShapeKind, Stroke, TextItem, TextOverlay, Tool,
+    Toolbar, ToolbarAction, View, note_ink, parse_hex, rect_of, rotate_handle, selected_linear,
     selection_frame_with,
 };
 use crate::config;
@@ -2418,8 +2418,9 @@ impl Renderer {
         }
         // Interface on the canvas: only while something is held, so a press on it can be told from
         // a press on the drawing by the same rule that says the control is there. The edit control
-        // is live only for one selected line or arrow; a cluster still gets move-to-board.
-        if overlay.selection.is_some() && overlay.toolbar.is_some() {
+        // is live only for one selected line or arrow; a cluster still gets move-to-board. The card
+        // outlives the selection by one fold, which is why it is the toolbar that says it is there.
+        if let Some(card) = overlay.toolbar.as_ref().and_then(|toolbar| toolbar.card) {
             let (w, h) = (
                 pixmap.width() as f32 / scale,
                 pixmap.height() as f32 / scale,
@@ -2449,6 +2450,7 @@ impl Renderer {
                     can_duplicate,
                     can_space,
                 },
+                card,
             );
         }
         if let Some(at) = overlay.eraser {
@@ -4149,6 +4151,7 @@ impl Renderer {
         surface: (f32, f32),
         scale: f32,
         state: CardState,
+        view: CardView,
     ) {
         let CardState {
             can_edit,
@@ -4157,11 +4160,17 @@ impl Renderer {
             can_space,
         } = state;
         let layout = action_card_layout(surface);
+        let face = card_face(
+            layout,
+            |control| self.text_width(control.hint(), TOOLBAR_TEXT_SIZE),
+            view.grow,
+            view.hint,
+        );
         let card = Rect {
-            x: layout.card.x * scale,
-            y: layout.card.y * scale,
-            w: layout.card.w * scale,
-            h: layout.card.h * scale,
+            x: face.card.x * scale,
+            y: face.card.y * scale,
+            w: face.card.w * scale,
+            h: face.card.h * scale,
         };
         round_rect(
             pixmap,
@@ -4171,13 +4180,37 @@ impl Renderer {
             Some((parse_hex(TOOLBAR_CARD_EDGE), TOOLBAR_HAIRLINE * scale)),
         );
         draw_card_shadow(pixmap, card, TOOLBAR_RADIUS * scale, scale);
-        for (rect, label, enabled, active) in [
-            (layout.edit, "edit", can_edit, editing),
-            (layout.duplicate, "duplicate", can_duplicate, false),
-            (layout.space, "space", can_space, false),
-            (layout.move_, "move to board", true, false),
-            (layout.ai, "ai", true, false),
-        ] {
+        // A control under the pointer wears the wash a rail block wears, on the same spring.
+        if let Some(hint) = view.hint
+            && let Some((_, at)) = face
+                .controls
+                .iter()
+                .find(|(control, _)| *control == hint.control)
+        {
+            let mut fill = parse_hex(TOOLBAR_HOVER_FILL);
+            fill[3] = (fill[3] as f32 * hint.grow.clamp(0.0, 1.0)) as u8;
+            round_rect(
+                pixmap,
+                Rect {
+                    x: at.x * scale,
+                    y: at.y * scale,
+                    w: at.w * scale,
+                    h: at.h * scale,
+                },
+                TOOLBAR_RADIUS * scale,
+                fill,
+                None,
+            );
+        }
+        let labels = [
+            (CardControl::Edit, "edit", can_edit, editing),
+            (CardControl::Duplicate, "duplicate", can_duplicate, false),
+            (CardControl::Space, "space", can_space, false),
+            (CardControl::Move, "move to board", true, false),
+            (CardControl::Ai, "ai", true, false),
+        ];
+        for (control, _, _, active) in labels {
+            let rect = card_control_rect(layout, control);
             if active {
                 let button = Rect {
                     x: rect.x * scale,
@@ -4193,6 +4226,16 @@ impl Renderer {
                     None,
                 );
             }
+        }
+        // Every word is written where it settles and clipped to the plate that has grown over it: an
+        // opening card uncovers its labels from the middle out, and a folding one gives them back.
+        for (control, label, enabled, active) in labels {
+            let rect = card_control_rect(layout, control);
+            let grown = face
+                .controls
+                .iter()
+                .find(|(candidate, _)| *candidate == control)
+                .map_or(rect, |(_, at)| *at);
             let ink = if !enabled {
                 TOOLBAR_LABEL_TEXT
             } else if active {
@@ -4209,7 +4252,7 @@ impl Renderer {
                 ink,
                 label,
             );
-            self.draw_text(
+            self.draw_text_clipped(
                 pixmap,
                 &text,
                 Screen {
@@ -4218,9 +4261,66 @@ impl Renderer {
                 },
                 None,
                 None,
+                Some(grown),
+            );
+        }
+        // The hint: a pill that opens from its left edge, its word uncovered as the edge passes it.
+        if let (Some(hint), Some(pill)) = (view.hint, face.hint) {
+            round_rect(
+                pixmap,
+                Rect {
+                    x: pill.x * scale,
+                    y: pill.y * scale,
+                    w: pill.w * scale,
+                    h: pill.h * scale,
+                },
+                TOOLBAR_RADIUS * scale,
+                parse_hex(TOOLBAR_PLATE_FILL),
+                Some((parse_hex(TOOLBAR_CARD_EDGE), TOOLBAR_HAIRLINE * scale)),
+            );
+            let word = hint.control.hint();
+            let at = card_control_rect(layout, hint.control);
+            let width = self.text_width(word, TOOLBAR_TEXT_SIZE);
+            let full = Rect {
+                x: at.x + (at.w - width) / 2.0,
+                y: pill.y,
+                w: pill.w,
+                h: pill.h,
+            };
+            let text = toolbar_text(
+                at.x + (at.w - width) / 2.0,
+                full.y,
+                CARD_HINT_H,
+                TOOLBAR_TEXT_SIZE,
+                TOOLBAR_LABEL_TEXT,
+                word,
+            );
+            self.draw_text_with(
+                pixmap,
+                &text,
+                Screen {
+                    scale,
+                    view: View::default(),
+                },
+                None,
+                Some(Reveal::After(pill.x + pill.w)),
                 None,
             );
         }
+    }
+
+    /// The pill one control's hint settles in, in logical pixels: what the frame paints above the
+    /// card while the pointer rests there, and what damage has to repaint when it folds.
+    pub fn card_hint_bounds(&mut self, size: (f32, f32), control: CardControl) -> Rect {
+        let layout = action_card_layout(size);
+        card_face(
+            layout,
+            |control| self.text_width(control.hint(), TOOLBAR_TEXT_SIZE),
+            1.0,
+            Some(CardHint { control, grow: 1.0 }),
+        )
+        .hint
+        .unwrap_or(layout.card)
     }
 
     /// The toolbar block under a pointer position, in logical pixels, or `None` outside the rail.
@@ -6501,6 +6601,85 @@ const ACTION_DUPLICATE_W: f32 = 92.0;
 const ACTION_SPACE_W: f32 = 52.0;
 /// The selection card's `ai` control: two letters, so a short plate.
 const ACTION_AI_W: f32 = 46.0;
+
+/// How wide the card's plates are when it has just appeared: a sliver at the bottom centre rather
+/// than nothing, so the first frame of the opening already says where the bar will be.
+const CARD_GROW_FLOOR: f32 = 0.22;
+/// The pill a control's hint is written in, above the card: its height, the gap under it, and the
+/// padding each side of the word.
+const CARD_HINT_H: f32 = 24.0;
+const CARD_HINT_GAP: f32 = 8.0;
+const CARD_HINT_PAD: f32 = 11.0;
+
+/// The card's control rects in the order they sit along it, so the drawing, the hit test and the
+/// hint all walk one list.
+fn card_controls(layout: ActionCardLayout) -> [(CardControl, Rect); 5] {
+    [
+        (CardControl::Edit, layout.edit),
+        (CardControl::Duplicate, layout.duplicate),
+        (CardControl::Space, layout.space),
+        (CardControl::Move, layout.move_),
+        (CardControl::Ai, layout.ai),
+    ]
+}
+
+fn card_control_rect(layout: ActionCardLayout, control: CardControl) -> Rect {
+    card_controls(layout)
+        .into_iter()
+        .find(|(candidate, _)| *candidate == control)
+        .map_or(layout.card, |(_, rect)| rect)
+}
+
+/// A rect's width and left edge scaled about `centre` by `factor`: the card opening about its own
+/// middle, so the two ends move out together and the middle controls barely move at all.
+fn scale_about(rect: Rect, centre: f32, factor: f32) -> Rect {
+    Rect {
+        x: centre + (rect.x - centre) * factor,
+        w: rect.w * factor,
+        ..rect
+    }
+}
+
+/// The card and its controls after `grow`, and — when a pointer rests on one — that control's descrip-
+/// tion pill. Both the drawing and the damage box are built from this, so a frame that paints the pill
+/// and the frame that erases it agree about where it was.
+struct CardFace {
+    card: Rect,
+    controls: [(CardControl, Rect); 5],
+    hint: Option<Rect>,
+}
+
+fn card_face(
+    layout: ActionCardLayout,
+    mut size_text: impl FnMut(CardControl) -> f32,
+    grow: f32,
+    hint: Option<CardHint>,
+) -> CardFace {
+    let factor = CARD_GROW_FLOOR + (1.0 - CARD_GROW_FLOOR) * grow.clamp(0.0, 1.0);
+    let centre = layout.card.x + layout.card.w / 2.0;
+    let hint = hint.map(|hint| {
+        let at = card_control_rect(layout, hint.control);
+        let w = size_text(hint.control) + 2.0 * CARD_HINT_PAD;
+        // The pill's left edge is where it settles; only its right edge moves while it opens, so the
+        // word is uncovered from its first letter the way a block's caption is.
+        let full = Rect {
+            x: at.x + (at.w - w) / 2.0,
+            y: layout.card.y - CARD_HINT_GAP - CARD_HINT_H,
+            w,
+            h: CARD_HINT_H,
+        };
+        Rect {
+            w: full.w * hint.grow.clamp(0.0, 1.0),
+            ..full
+        }
+    });
+    CardFace {
+        card: scale_about(layout.card, centre, factor),
+        controls: card_controls(layout)
+            .map(|(control, rect)| (control, scale_about(rect, centre, factor))),
+        hint,
+    }
+}
 
 /// What the selection action card shows: which of its controls act on this selection, and whether the
 /// linear editor is already open.
@@ -9576,6 +9755,7 @@ mod tests {
             can_redo: false,
             can_duplicate: false,
             can_space: false,
+            card: None,
             ai_working: false,
             ai_attention: crate::ai::Attention::Idle,
             roundness: false,
@@ -9889,6 +10069,7 @@ mod tests {
                 can_redo: false,
                 can_duplicate: false,
                 can_space: false,
+                card: None,
                 ai_working: false,
                 ai_attention: crate::ai::Attention::Idle,
                 roundness: false,
@@ -10254,6 +10435,7 @@ mod tests {
             can_redo: false,
             can_duplicate: false,
             can_space: false,
+            card: None,
             ai_working: false,
             ai_attention: crate::ai::Attention::Idle,
             roundness: false,
