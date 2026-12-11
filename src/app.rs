@@ -1200,6 +1200,8 @@ impl App {
                                 .is_some_and(|ann| ann.has_two_closed(&selection.items))
                         })
                     }),
+                    ai_working: self.ai.streaming(),
+                    ai_attention: self.ai.attention(),
                     roundness: self.roundness,
                     fill: self.fill_idx,
                     open: open_palette,
@@ -2068,9 +2070,6 @@ impl App {
         self.end_text_edit();
         self.commit_rename();
         self.close_panels();
-        if self.ai.streaming() {
-            self.ai.abort();
-        }
         let board = self
             .outputs
             .get(&key)
@@ -2103,6 +2102,7 @@ impl App {
         self.ai.output = Some(key);
         self.ai.focus = true;
         self.sync_text_input();
+        self.settle_ai();
         self.refresh_ai();
         self.dirty = true;
         true
@@ -2112,9 +2112,6 @@ impl App {
     /// that belonged to the board being left. Every board keeps its own transcript, draft and diagram
     /// ids, so nothing crosses between them.
     pub(crate) fn follow_board(&mut self, board: &str) {
-        if self.ai.streaming() {
-            self.ai.abort();
-        }
         self.ai.enter(board);
         self.sync_text_input();
         self.refresh_ai();
@@ -2127,8 +2124,9 @@ impl App {
         if !self.ai.open {
             return;
         }
-        self.ai.abort();
-        self.ai.clear_preview();
+        // Closing is not cancelling: the request belongs to its conversation and keeps arriving, and the
+        // rail's AI block is where it says so. Only the drawing comes off the board.
+        self.ai.hide_preview();
         self.ai.focus = false;
         self.ai.pointer_captured = false;
         // The output keeps the card while it folds back out, so the way out is the way in; the input
@@ -2138,7 +2136,35 @@ impl App {
         log("AI panel closed");
         self.sync_text_input();
         self.refresh_ai();
+        // The rail is where a request now says it is still running.
+        self.refresh_toolbar();
         self.dirty = true;
+    }
+
+    /// Open the conversation a finished answer belongs to: an answer that arrived while the panel was
+    /// closed or showing another conversation is read now, which is when its diagram is drawn and
+    /// committed — one step, as if the reader had watched it arrive. A failure is read by opening too.
+    fn settle_ai(&mut self) {
+        let key = self.ai.shown_key();
+        let Some(session) = self.ai.session_at(&key) else {
+            return;
+        };
+        if !session.unread {
+            return;
+        }
+        let failed = session.error.is_some();
+        if let Some(session) = self.ai.session_at_mut(&key) {
+            session.unread = false;
+        }
+        if failed {
+            self.refresh_toolbar();
+            return;
+        }
+        self.refresh_ai_preview();
+        if self.ai.session().error.is_none() {
+            self.commit_ai_preview();
+        }
+        self.refresh_toolbar();
     }
 
     /// Take the keyboard out of the panel's input line and leave the panel open: a press on the canvas
@@ -2331,6 +2357,18 @@ impl App {
     /// answer takes its place.
     pub(crate) fn send_ai(&mut self) {
         if self.ai.streaming() {
+            // One request at a time, and the refusal says so instead of doing nothing: the request may be
+            // for a conversation that is not on screen, which is why a press appears to be ignored.
+            let where_ = self
+                .ai
+                .streaming_board()
+                .unwrap_or("another board")
+                .to_string();
+            self.ai.session_mut().error = Some(format!(
+                "a request is still running on {where_}; stop it first"
+            ));
+            self.refresh_ai();
+            self.dirty = true;
             return;
         }
         let seed = self
@@ -2462,8 +2500,16 @@ impl App {
     /// answer was never content, and it belongs to the board that asked for it.
     pub(crate) fn cancel_ai(&mut self, reason: &str) {
         // The failure belongs to the conversation that asked, which is not always the one on screen.
+        let key = self
+            .ai
+            .streaming_key()
+            .unwrap_or_else(|| self.ai.shown_key());
         self.ai.fail_asking(reason);
         self.ai.abort();
+        if let Some(session) = self.ai.session_at_mut(&key) {
+            session.unread = true;
+        }
+        self.refresh_toolbar();
         self.refresh_ai();
         self.dirty = true;
     }
@@ -2509,15 +2555,28 @@ impl App {
     /// The stream's own tick: drain the reader, rebuild the preview when it is due, and commit the
     /// diagram once the answer is complete.
     fn pump_ai(&mut self) {
+        // The conversation that asked, captured before a completion can clear it: its answer belongs there
+        // whether or not that conversation is the one on screen.
+        let asking = self.ai.streaming_key();
         let was = self.ai.streaming();
         if self.ai.poll() {
             self.refresh_ai();
         }
+        let streaming = self.ai.streaming();
+        if was != streaming {
+            // The rail carries the request's own state: starting and finishing both change it.
+            self.refresh_toolbar();
+        }
+        // Laid out and committed only for a conversation the reader is looking at: a background answer is
+        // read when its conversation is opened, not behind the reader's back.
+        let watched = self.ai.open && asking.as_ref() == Some(&self.ai.shown_key());
         // Rebuild only when the answer has grown since the last build. A stream that never sends its
         // end marker stays open, and a timer that re-parsed the same text would spend the machine on
         // nothing: an answer that is already on screen must not be laid out again.
-        let streaming = self.ai.streaming();
-        if streaming && self.ai.session().last_preview.elapsed() >= crate::ai::PREVIEW_INTERVAL {
+        if streaming
+            && watched
+            && self.ai.session().last_preview.elapsed() >= crate::ai::PREVIEW_INTERVAL
+        {
             let answer_len = self
                 .ai
                 .session()
@@ -2530,18 +2589,33 @@ impl App {
             }
         }
         if was && !streaming {
-            if self.ai.session().error.is_some() {
-                // A failed or stopped request leaves nothing on the board, not even the part that parsed.
-                self.ai.clear_preview();
-                self.refresh_ai();
-            } else {
-                self.refresh_ai_preview();
-                if self.ai.session().error.is_none() {
-                    self.commit_ai_preview();
+            if watched {
+                if self.ai.session().error.is_some() {
+                    // A failed or stopped request leaves nothing on the board, not even the part that parsed.
+                    self.ai.clear_preview();
+                    self.refresh_ai();
+                } else {
+                    self.refresh_ai_preview();
+                    if self.ai.session().error.is_none() {
+                        self.commit_ai_preview();
+                    }
                 }
+                self.ai.session_mut().follow = true;
+                self.refresh_ai();
+            } else if let Some(key) = asking.as_ref() {
+                // Nobody was looking: mark the conversation, take no document action, and let the rail say
+                // so. `settle_ai` is what draws and commits it when the conversation is opened.
+                if let Some(session) = self.ai.session_at_mut(key) {
+                    session.unread = true;
+                    session.follow = true;
+                    session.preview = None;
+                    session.patch = None;
+                    session.preview_skip.clear();
+                }
+                log("ai: the answer finished while its conversation was not on screen");
+                self.refresh_toolbar();
+                self.dirty = true;
             }
-            self.ai.session_mut().follow = true;
-            self.refresh_ai();
         }
     }
 

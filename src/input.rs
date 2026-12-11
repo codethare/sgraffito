@@ -1603,6 +1603,9 @@ impl App {
             ToolbarAction::Ai => {
                 self.open_ai(acting);
             }
+            // The rail's stop control: the same act as the send block's stop, reachable without opening
+            // the panel, because a background answer must be cancellable from where its mark is.
+            ToolbarAction::AiStop => self.stop_ai(),
             ToolbarAction::Tool(tool) => self.set_tool(tool),
             ToolbarAction::Color(index) => {
                 self.set_color(index);

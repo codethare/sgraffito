@@ -103,6 +103,10 @@ const TOOLBAR_BLOCK_FILL: &str = "#1c1c1ce6";
 const TOOLBAR_BLOCK_EDGE: &str = "#ffffff26";
 /// macOS system accent, used for the armed tool's block and the active colour's ring.
 const TOOLBAR_ACCENT: &str = "#0a84ffff";
+/// The rail's word that an answer has arrived unread, and that one failed: the same green and red the
+/// palette gives a note and an alert, so the rail introduces no colour of its own.
+const AI_DONE: &str = "#2ec27eff";
+const AI_FAILED: &str = "#e01b24ff";
 /// `#rrggbbaa`. The scrim an edit-mode frame is painted on: black at 90% opacity over the whole
 /// output, under the annotations and the rail, so what is behind the surface — the wallpaper and the
 /// user's other windows — is dimmed and the content on the surface is what can be read. Locked mode
@@ -298,6 +302,9 @@ fn key_of(action: ToolbarAction) -> Option<&'static str> {
         ToolbarAction::CancelDeleteBoard => return None,
         ToolbarAction::Shared => "F",
         ToolbarAction::Ai => "I",
+        // A stop control has no key of its own: stopping is what the send block does while an answer
+        // streams, and this is the same act from the rail.
+        ToolbarAction::AiStop => return None,
         ToolbarAction::Link | ToolbarAction::Round => return None,
         ToolbarAction::Backdrop(_) => return None,
         // The fill colours have no key: the swatch and its strip are the whole way in, as the
@@ -899,6 +906,68 @@ pub fn rail_column(toolbar: &Toolbar, surface: f32) -> f32 {
         (0.0, surface)
     };
     rail_layout(toolbar, output, position).column
+}
+
+/// The rail's word about the AI panel: a mark on its block while an answer is running or has arrived
+/// unread, and a stop square beside the mark while one is running. Drawn on the block's square in device
+/// pixels, and deliberately static: a pulse would keep a frame loop alive for a decoration.
+fn draw_ai_mark(
+    pixmap: &mut PixmapMut,
+    square: Rect,
+    attention: crate::ai::Attention,
+    working: bool,
+    scale: f32,
+) {
+    use crate::ai::Attention;
+    let color = match attention {
+        Attention::Idle => return,
+        Attention::Working => TOOLBAR_ACCENT,
+        Attention::Done => AI_DONE,
+        Attention::Failed => AI_FAILED,
+    };
+    let c = parse_hex(color);
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(c[0], c[1], c[2], c[3]);
+    paint.anti_alias = true;
+    let radius = (square.w * 0.11).max(1.5 * scale);
+    let mut dot = PathBuilder::new();
+    dot.push_circle(square.x + radius * 1.8, square.y + radius * 1.8, radius);
+    if let Some(dot) = dot.finish() {
+        pixmap.fill_path(
+            &dot,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    if working {
+        // The stop square sits in the corner the hit test gives it, so what is drawn and what a press
+        // lands on are the same rect.
+        let side = square.w * 0.45;
+        let mut stop = PathBuilder::new();
+        let x = square.x + square.w - side - radius * 1.2;
+        let y = square.y + square.h - side - radius * 1.2;
+        let reach = side * 0.55;
+        stop.move_to(x, y);
+        stop.line_to(x + reach, y);
+        stop.line_to(x + reach, y + reach);
+        stop.line_to(x, y + reach);
+        stop.close();
+        if let Some(stop) = stop.finish() {
+            let ink = parse_hex(TOOLBAR_FOREGROUND);
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(ink[0], ink[1], ink[2], ink[3]);
+            paint.anti_alias = true;
+            pixmap.fill_path(
+                &stop,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
 }
 
 /// The rail's blocks and its open panel's rows, in the order they are laid out: the list the tests walk, and the
@@ -3375,6 +3444,19 @@ impl Renderer {
                 };
                 let hovered =
                     control.block.action.is_some() && control.block.action == toolbar.hover;
+                if matches!(
+                    control.block.action,
+                    Some(ToolbarAction::More | ToolbarAction::Ai)
+                ) && toolbar.ai_attention != crate::ai::Attention::Idle
+                {
+                    draw_ai_mark(
+                        pixmap,
+                        square,
+                        toolbar.ai_attention,
+                        toolbar.ai_working,
+                        scale,
+                    );
+                }
                 // The key on the block's face. It is the primary shortcut only; the capsule the block
                 // opens into states the full key, an alternate or a chord included.
                 let badge = control.block.action.and_then(badge_of);
@@ -4225,6 +4307,13 @@ impl Renderer {
                 && across >= r.across
                 && across < r.across + r.across_extent
         };
+        // The stop control answers before everything: it sits inside the AI block's own square, and its whole
+        // purpose is to win over the block's press.
+        if let Some(stop) = pill.ai_stop
+            && inside(&stop)
+        {
+            return Some(ToolbarAction::AiStop);
+        }
         // The corridor answers before the rail's own rows: it is the way from the block into the list.
         if let Some((corridor, owner)) = pill.corridor
             && inside(&corridor)
@@ -4677,9 +4766,27 @@ impl Renderer {
             }
             _ => None,
         };
+        // The stop control is a corner of the AI block's square, worked out from the block's own rect so it
+        // travels with whatever edge the rail is docked to. Kept beside the hit list rather than in it: that
+        // list is walked in column order and its gaps are filled from one hit to the next, so a hit inside a
+        // block would cap that block's own row and break the walk.
+        let ai_stop = controls
+            .iter()
+            .find(|control| control.block.action == Some(ToolbarAction::More))
+            .filter(|_| toolbar.ai_working)
+            .map(|control| {
+                let side = TOOLBAR_BLOCK * 0.45;
+                RailRect {
+                    along: control.along + TOOLBAR_BLOCK - side,
+                    across: control.across + TOOLBAR_BLOCK - side,
+                    along_extent: side,
+                    across_extent: side,
+                }
+            });
         ToolbarPill {
             controls,
             hits,
+            ai_stop,
             corridor,
             panel,
             column,
@@ -5661,10 +5768,14 @@ fn same_layout(a: &Toolbar, b: &Toolbar) -> bool {
     // the transition progress does not change the layout, only what the edge has uncovered. `more` and
     // `scrim` are: one adds a block and the other changes a label, so leaving either out would reuse the
     // previous layout and make the drawer's control unreachable.
+    // `ai_working` is here because it adds a hit box — the stop corner — even though the blocks are the
+    // same size: leaving it out handed a press on the stop the layout built before the request started.
     a.tool == b.tool
         && a.color == b.color
         && a.fill == b.fill
         && a.size == b.size
+        && a.ai_working == b.ai_working
+        && a.ai_attention == b.ai_attention
         && a.hover == b.hover
         && a.more == b.more
         && a.boards_open == b.boards_open
@@ -5712,6 +5823,9 @@ struct ToolbarPill {
     /// and a step into a neighbouring block would read as leaving the menu. It is a strip of its own rather
     /// than a wider box on the block, because the rail's rows answer in column order and a later row would win.
     corridor: Option<(RailRect, ToolbarAction)>,
+    /// The stop control on the AI block while a request is in flight: tested before the block itself, so a
+    /// press in that corner cancels rather than opening a panel that is already saying the request runs.
+    ai_stop: Option<RailRect>,
     /// The one card behind the open panel's rows, fitted to them.
     panel: Option<RailRect>,
     /// Length of the rail's own column on this output, which the plate and the origin are placed from.
@@ -9462,6 +9576,8 @@ mod tests {
             can_redo: false,
             can_duplicate: false,
             can_space: false,
+            ai_working: false,
+            ai_attention: crate::ai::Attention::Idle,
             roundness: false,
             open: None,
             fill: None,
@@ -9773,6 +9889,8 @@ mod tests {
                 can_redo: false,
                 can_duplicate: false,
                 can_space: false,
+                ai_working: false,
+                ai_attention: crate::ai::Attention::Idle,
                 roundness: false,
                 open: None,
                 fill: None,
@@ -10136,6 +10254,8 @@ mod tests {
             can_redo: false,
             can_duplicate: false,
             can_space: false,
+            ai_working: false,
+            ai_attention: crate::ai::Attention::Idle,
             roundness: false,
             open: None,
             fill: None,
@@ -10414,6 +10534,7 @@ mod tests {
                 // are never walked by this test.
                 ToolbarAction::Link
                 | ToolbarAction::Round
+                | ToolbarAction::AiStop
                 | ToolbarAction::AskDeleteBoard(_)
                 | ToolbarAction::CancelDeleteBoard
                 | ToolbarAction::Undo

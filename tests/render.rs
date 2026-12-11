@@ -484,6 +484,8 @@ fn toolbar(tool: Tool, color: &'static str, size: f32, hover: Option<ToolbarActi
         can_redo: false,
         can_duplicate: false,
         can_space: false,
+        ai_working: false,
+        ai_attention: sgraffito::ai::Attention::Idle,
         roundness: false,
         open: None,
         fill: None,
@@ -2623,6 +2625,8 @@ fn a_row_of_the_panel_can_be_clicked_with_the_pointer_on_the_block_that_opened_i
         can_redo: false,
         can_duplicate: false,
         can_space: false,
+        ai_working: false,
+        ai_attention: sgraffito::ai::Attention::Idle,
         roundness: false,
         open: None,
         fill: None,
@@ -5077,6 +5081,8 @@ fn ai_toolbar() -> Toolbar {
         can_redo: false,
         can_duplicate: false,
         can_space: false,
+        ai_working: false,
+        ai_attention: sgraffito::ai::Attention::Idle,
         roundness: true,
         open: None,
         fill: None,
@@ -5964,5 +5970,59 @@ fn an_image_with_no_asset_paints_a_placeholder_rather_than_nothing() {
     assert!(
         inside < 4000,
         "the placeholder fills its box rather than outlining it: {inside} pixels"
+    );
+}
+
+/// The rail carries the request's own state: while an answer is in flight the AI block grows a stop
+/// control in its corner, and a press there stops instead of opening the panel. Without a request the
+/// whole block opens, exactly as before.
+#[test]
+fn the_ai_block_carries_a_stop_control_while_a_request_runs() {
+    let (w, h) = (800.0, 600.0);
+    let mut renderer = Renderer::new();
+    let idle = rail();
+    // The AI row lives in the drawer, and the drawer's own block is what carries the mark: it is the
+    // one AI control that is on the rail whether or not anything is open.
+    let row = row_of(&mut renderer, &idle, w, h, ToolbarAction::More);
+    let band = toolbar_bounds(&idle, w, h);
+    let x_at = |x: f32| band.x + 1.0 + x;
+    let opens = (0..60)
+        .map(|x| x as f32 + 0.5)
+        .filter(|x| renderer.toolbar_hit(&idle, w, h, x_at(*x), row) == Some(ToolbarAction::More))
+        .count();
+    assert!(opens > 0, "the idle block must open the drawer");
+
+    let working = Toolbar {
+        ai_working: true,
+        ai_attention: sgraffito::ai::Attention::Working,
+        ..rail()
+    };
+    // The control is a corner, so the sweep is two-dimensional: a press anywhere in the block's square is
+    // either the stop or the drawer.
+    let stops: Vec<(f32, f32)> = (0..60)
+        .flat_map(|x| (0..48).map(move |y| (x as f32 + 0.5, row + y as f32 + 0.5)))
+        .filter(|(x, y)| {
+            renderer.toolbar_hit(&working, w, h, x_at(*x), *y) == Some(ToolbarAction::AiStop)
+        })
+        .collect();
+    assert!(
+        !stops.is_empty(),
+        "a running request must be cancellable from the rail"
+    );
+    assert!(
+        stops.len() < 60 * 48 / 2,
+        "the stop control is a corner, not the whole block: {} of {} points",
+        stops.len(),
+        60 * 48
+    );
+    let opens_while_running = (0..60)
+        .map(|x| x as f32 + 0.5)
+        .filter(|x| {
+            renderer.toolbar_hit(&working, w, h, x_at(*x), row) == Some(ToolbarAction::More)
+        })
+        .count();
+    assert!(
+        opens_while_running > 0,
+        "the rest of the block still opens the drawer, which is where the AI row is"
     );
 }

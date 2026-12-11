@@ -271,6 +271,8 @@ fn rail_state() -> Toolbar {
         can_redo: false,
         can_duplicate: false,
         can_space: false,
+        ai_working: false,
+        ai_attention: sgraffito::ai::Attention::Idle,
         roundness: false,
         open: None,
         fill: None,

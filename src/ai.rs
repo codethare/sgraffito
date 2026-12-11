@@ -395,6 +395,9 @@ pub struct Session {
     pub place: Option<[f32; 2]>,
     /// The arrangement the diagram on the board was drawn with: what a view switch counts from.
     pub view: Option<MapKind>,
+    /// An answer finished while nobody was looking at this conversation: the rail shows a mark, and
+    /// opening the conversation is what settles it.
+    pub unread: bool,
 }
 
 impl Default for Session {
@@ -459,6 +462,7 @@ impl Session {
             preview_skip: Vec::new(),
             place: None,
             view: None,
+            unread: false,
         }
     }
 
@@ -532,6 +536,19 @@ pub struct Moved {
     pub scroll: bool,
     /// Something the whole card shows changed, such as the strip's multiplier.
     pub view: bool,
+}
+
+/// What the rail's AI block has to say while the panel is closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Attention {
+    #[default]
+    Idle,
+    /// A request is in flight, whether or not the panel is open.
+    Working,
+    /// An answer finished unread.
+    Done,
+    /// A request failed or was stopped, and nobody has read why.
+    Failed,
 }
 
 /// Which of a board's conversations the panel shows. The board has one of its own, opened by `I`; the
@@ -702,6 +719,51 @@ impl Chat {
         let session = self.sessions.entry(key).or_default();
         session.preview = None;
         session.error = Some(reason.to_string());
+    }
+
+    /// How the rail's AI block stands without the panel open: a request in flight, an answer nobody has
+    /// read, a failure nobody has read, or nothing.
+    pub fn attention(&self) -> Attention {
+        if self.streaming() {
+            return Attention::Working;
+        }
+        let unread = self.sessions.values().filter(|session| session.unread);
+        let mut seen = Attention::Idle;
+        for session in unread {
+            if session.error.is_some() {
+                return Attention::Failed;
+            }
+            seen = Attention::Done;
+        }
+        seen
+    }
+
+    /// The conversation a request in flight belongs to, which is where its answer lands.
+    pub fn streaming_key(&self) -> Option<(String, Scope)> {
+        self.streaming.clone()
+    }
+
+    /// The conversation on screen, as the key its state is stored under.
+    pub fn shown_key(&self) -> (String, Scope) {
+        self.key.clone()
+    }
+
+    /// One conversation by key, whether or not it is the one on screen.
+    pub fn session_at(&self, key: &(String, Scope)) -> Option<&Session> {
+        self.sessions.get(key)
+    }
+
+    pub fn session_at_mut(&mut self, key: &(String, Scope)) -> Option<&mut Session> {
+        self.sessions.get_mut(key)
+    }
+
+    /// Take the preview off the board without forgetting what the answer was asked to expand: closing the
+    /// panel hides the drawing, it does not cancel the request or the place the answer will take.
+    pub fn hide_preview(&mut self) {
+        let session = self.session_mut();
+        session.preview = None;
+        session.patch = None;
+        session.preview_skip.clear();
     }
 
     /// The board an answer is arriving for, if one is.
@@ -4337,6 +4399,32 @@ mod tests {
             3,
             "one edge across a column counts every box it enters"
         );
+    }
+
+    /// The rail's word without the panel: nothing while idle, a request in flight, an answer nobody has
+    /// read, and a failure nobody has read — each from its own conversation, not from the one on screen.
+    #[test]
+    fn the_rail_reads_attention_from_any_conversation() {
+        let mut ai = Chat::new();
+        assert_eq!(ai.attention(), Attention::Idle);
+
+        let key = ai.shown_key();
+        ai.session_mut().unread = true;
+        assert_eq!(ai.attention(), Attention::Done);
+
+        ai.session_mut().error = Some("boom".into());
+        assert_eq!(ai.attention(), Attention::Failed);
+
+        // Read: opening that conversation clears its own mark, and the rail goes quiet.
+        ai.session_mut().unread = false;
+        assert_eq!(ai.attention(), Attention::Idle);
+        let _ = key;
+
+        // A conversation that is not on screen still counts: the mark is about the request, not the view.
+        ai.enter("another board");
+        ai.session_mut().unread = true;
+        ai.enter("a third board");
+        assert_eq!(ai.attention(), Attention::Done);
     }
 
     /// The rule as a fact about the layouts we ship: none of the readings of a realistic map enters a node.

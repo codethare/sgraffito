@@ -259,6 +259,8 @@ pub enum ToolbarAction {
     Round,
     /// Open the AI mind-map panel on this screen.
     Ai,
+    /// Stop the request in flight, from the rail, without opening the panel.
+    AiStop,
 }
 
 /// What edit mode paints behind the document. Locked mode always paints nothing, because that
@@ -4795,6 +4797,10 @@ pub struct Toolbar {
     /// Whether the selection holds at least two closed shapes or notes, which is what `space` needs
     /// to leave a gap between.
     pub can_space: bool,
+    /// Whether an AI request is in flight, which is what makes the rail's AI block carry a stop control.
+    pub ai_working: bool,
+    /// What that block has to say while the panel is closed.
+    pub ai_attention: crate::ai::Attention,
     /// Whether new lines and arrows are drawn with rounded corners, and the selected ones currently
     /// carry that style.
     pub roundness: bool,

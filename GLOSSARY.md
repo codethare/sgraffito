@@ -55,6 +55,11 @@ end can name it.
 The space `space` leaves between adjacent **Closed Shapes** of a **Selection**.
 _Avoid_: margin, padding, inset
 
+**Background Reply**:
+A **Reply** still arriving for the conversation that asked, while the panel is closed or showing another one.
+It is never cancelled by looking elsewhere; it lands only when its conversation is opened.
+_Avoid_: async answer, detached request
+
 **Piercing**:
 One segment of a **Linear Element** passing through the inside of a **Closed Shape** that is not one of its
 two ends. Counted per edge and per shape in the way; touching an outline is not a piercing.
