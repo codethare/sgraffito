@@ -1318,6 +1318,65 @@ impl Board {
         item_bounds(self, id)
     }
 
+    /// Move the named shapes and rewrite the named labels, as one change: what an AI patch does. The
+    /// label is only written here; centring it needs the renderer's measurement, so the caller re-places
+    /// it. Returns the damage, or `None` when nothing changed.
+    pub fn apply_patch(
+        &mut self,
+        moves: &[(u64, [f32; 2])],
+        labels: &[(u64, String)],
+    ) -> Option<Rect> {
+        let mut damage: Option<Rect> = None;
+        for (id, delta) in moves {
+            let Some(index) = self.shape_index_by_id(*id) else {
+                continue;
+            };
+            let before = item_bounds(self, ItemId::Shape(index));
+            if let Some(after) = self.shift_item(ItemId::Shape(index), *delta)
+                && let Some(before) = before
+            {
+                damage = Some(
+                    damage.map_or(before.union(after), |box_| box_.union(before).union(after)),
+                );
+            }
+        }
+        for (id, text) in labels {
+            if let Some(index) = self.bound_text_index(*id) {
+                self.texts[index].text = text.clone();
+            }
+        }
+        let synced = self.sync_connectors();
+        if let Some(b) = synced {
+            damage = Some(damage.map_or(b, |a| a.union(b)));
+        }
+        damage
+    }
+
+    /// The elements a patch would change, as a board of their moved copies. The originals stay committed
+    /// and are left out of the raster while the preview is up, so the overlay paints these instead.
+    pub fn patched_preview(&self, moves: &[(u64, [f32; 2])], labels: &[(u64, String)]) -> Board {
+        let mut copy = self.clone();
+        copy.apply_patch(moves, labels);
+        let mut out = Board::default();
+        for (index, shape) in copy.shapes.iter().enumerate() {
+            match self.shapes.get(index) {
+                Some(was)
+                    if was.from == shape.from
+                        && was.to == shape.to
+                        && was.points == shape.points
+                        && was.rotate == shape.rotate => {}
+                _ => out.shapes.push(shape.clone()),
+            }
+        }
+        for (index, text) in copy.texts.iter().enumerate() {
+            match self.texts.get(index) {
+                Some(was) if was.text == text.text && was.x == text.x && was.y == text.y => {}
+                _ => out.texts.push(text.clone()),
+            }
+        }
+        out
+    }
+
     /// The live copies of every attached connector for a drag of `items` by `transform`. The
     /// raster keeps the committed connectors, so the overlay paints these in their place; the free
     /// endpoints still take the same transform as the selected elements.
@@ -4554,6 +4613,9 @@ pub struct Overlay {
     pub ai: Option<AiView>,
     /// The uncommitted mind map drawn live while the AI streams.
     pub ai_preview: Option<Board>,
+    /// The committed elements a patch preview replaces. The raster leaves them out so the preview's
+    /// moved copies are the only ones drawn.
+    pub ai_preview_skip: Vec<ItemId>,
 }
 
 /// One message of the AI panel as the frame draws it: which side it sits on, what it says, and whether

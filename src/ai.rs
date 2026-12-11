@@ -50,6 +50,24 @@ An arrangement the content cannot carry falls back to a ring, so name the one yo
 
 The structure, the content and the order are yours: decide what makes the answer clearest to read.
 Indent with two spaces. Keep the map to what reads on one screen — one root and at most 40 nodes.";
+/// What the model is told when it is rearranging elements that already exist. The ids are the handles;
+/// the labels are what the reader calls them; and the geometry is never the model's to give.
+pub const PATCH_PROMPT: &str = "\
+You rearrange the elements a drawing already holds. Answer in the user's language, at most two short
+sentences of prose, then exactly one fenced `mermaid` block, and nothing after it.
+
+The block must be a `mindmap` or a tree-shaped `flowchart` (one start, no node with two parents). Every
+node's text begins with `#<id> `, where the id is one of the elements listed below, followed by the label
+you want that element to show. Leave the label empty for an element that has none: a rearrangement cannot
+add a label. Use each id at most once, never invent an id, and never add or remove a node.
+
+Do not give coordinates. The arrangement is computed from what you write. A mind map may name its
+arrangement on a comment line after the first word, as usual:
+  %% sgraffito layout: radial | tree | tree-down | fishbone | compare | grid
+
+The elements, one per line, as `id | kind | label`:
+";
+
 /// The longest prompt that is sent, in bytes. A prompt this long is a paste accident, not a request.
 pub const MAX_PROMPT_BYTES: usize = 10_000;
 /// The longest answer that is kept, in bytes. Past this the request is aborted and what arrived stays
@@ -353,6 +371,11 @@ pub struct Session {
     /// What this request was asked to expand, when it was sent with a selection: the answer is laid out
     /// where that selection stood and takes its place.
     pub seed: Option<Seed>,
+    /// The elements a selection-scope request described, captured when it was sent: a patch is read
+    /// against it, so a reply can only name what the request carried. `None` in a board scope.
+    pub manifest: Option<crate::patch::Manifest>,
+    /// The patch the last reply asked for, once it has been read and planned.
+    pub patch: Option<crate::patch::Patch>,
     /// Where this answer's own box was put on the board, in canvas coordinates. A map grows as the answer
     /// streams, and a fresh search on every rebuild would make it hop across the board; it keeps its
     /// corner while that corner still fits.
@@ -418,6 +441,8 @@ impl Session {
             last_preview: Instant::now(),
             preview_len: 0,
             seed: None,
+            manifest: None,
+            patch: None,
             place: None,
             view: None,
         }
@@ -752,7 +777,15 @@ impl Chat {
             return Err("there is no prompt to send".into());
         };
         let seed = session.seed.as_ref().map(|seed| seed.text.as_str());
-        let body = request_body(&settings, &session.messages, &prompt, seed).to_string();
+        let manifest = session.manifest.clone();
+        let body = request_body(
+            &settings,
+            &session.messages,
+            &prompt,
+            seed,
+            manifest.as_ref(),
+        )
+        .to_string();
         crate::log::write(&format!(
             "ai: board {}, {} model {}, key {}",
             self.board,
@@ -878,7 +911,10 @@ fn session_id() -> String {
 
 /// The OpenAI-compatible request body: one system turn, the history that has landed, and the prompt.
 /// The system turn: the mind-map rules, and the words of the selection the answer is to expand.
-fn system_prompt(seed: Option<&str>) -> String {
+fn system_prompt(seed: Option<&str>, manifest: Option<&crate::patch::Manifest>) -> String {
+    if let Some(manifest) = manifest {
+        return format!("{PATCH_PROMPT}{}", manifest.prompt());
+    }
     match seed.map(str::trim).filter(|text| !text.is_empty()) {
         Some(text) => format!(
             "{SYSTEM_PROMPT}\n\nThe user selected this content on the board and wants it expanded in \
@@ -893,6 +929,7 @@ fn request_body(
     messages: &[Message],
     prompt: &str,
     seed: Option<&str>,
+    manifest: Option<&crate::patch::Manifest>,
 ) -> Value {
     let landed: Vec<&Message> = messages
         .iter()
@@ -910,7 +947,7 @@ fn request_body(
         })
         .collect();
     let mut turns = Vec::with_capacity(history.len() + 2);
-    turns.push(json!({ "role": "system", "content": system_prompt(seed) }));
+    turns.push(json!({ "role": "system", "content": system_prompt(seed, manifest) }));
     turns.extend(history);
     turns.push(json!({ "role": "user", "content": prompt }));
     json!({
@@ -4025,7 +4062,7 @@ mod tests {
                 streaming: true,
             },
         ];
-        let body = request_body(&settings, &messages, "second", None);
+        let body = request_body(&settings, &messages, "second", None, None);
         assert_eq!(body["stream"], serde_json::json!(true));
         assert_eq!(body["model"], serde_json::json!("test-model"));
         let turns = body["messages"].as_array().unwrap();
@@ -4444,12 +4481,56 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_request_carries_the_elements_it_holds() {
+        let manifest = crate::patch::Manifest {
+            entries: vec![
+                crate::patch::Entry {
+                    id: 1,
+                    kind: "rect".into(),
+                    label: "Camera".into(),
+                },
+                crate::patch::Entry {
+                    id: 2,
+                    kind: "rect".into(),
+                    label: String::new(),
+                },
+            ],
+            truncated: false,
+        };
+        let messages = vec![
+            Message {
+                role: Role::User,
+                text: "rearrange".into(),
+                streaming: false,
+            },
+            Message {
+                role: Role::Assistant,
+                text: String::new(),
+                streaming: true,
+            },
+        ];
+        let settings = AiSettings {
+            endpoint: "https://example.com/chat".into(),
+            model: "m".into(),
+            key: "k".into(),
+            timeout: std::time::Duration::from_secs(1),
+        };
+        let body = request_body(&settings, &messages, "rearrange", None, Some(&manifest));
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.starts_with(PATCH_PROMPT), "{system}");
+        assert!(system.contains("1 | rect | Camera"), "{system}");
+        assert!(system.contains("2 | rect | \n"), "{system}");
+        // The diagram rules are not in this prompt: a patch does not draw a new map.
+        assert!(!system.contains("You create Mermaid diagrams"), "{system}");
+    }
+
+    #[test]
     fn a_request_to_expand_a_selection_names_it() {
         // The system turn is the only place the model hears what was selected, and it stays the plain
         // rules when nothing was.
-        assert_eq!(system_prompt(None), SYSTEM_PROMPT);
-        assert_eq!(system_prompt(Some("   ")), SYSTEM_PROMPT);
-        let named = system_prompt(Some("Robot / Sensors"));
+        assert_eq!(system_prompt(None, None), SYSTEM_PROMPT);
+        assert_eq!(system_prompt(Some("   "), None), SYSTEM_PROMPT);
+        let named = system_prompt(Some("Robot / Sensors"), None);
         assert!(named.starts_with(SYSTEM_PROMPT), "{named}");
         assert!(named.contains("Robot / Sensors"), "{named}");
     }

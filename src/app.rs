@@ -2200,6 +2200,8 @@ impl App {
                     out.transient_dirty = true;
                 }
                 out.overlay.ai_preview = None;
+                // The originals the preview stood in for go back into the raster with it.
+                out.overlay.ai_preview_skip.clear();
             }
             self.dirty = true;
             return;
@@ -2246,12 +2248,28 @@ impl App {
             _ => 1.0,
         };
         let preview = self.ai.session().preview.clone();
+        // A patch preview stands in for the elements it moves: the raster leaves those out, so the copies
+        // the overlay paints are the only ones on screen.
+        let preview_skip: Vec<crate::canvas::ItemId> = {
+            let session = self.ai.session();
+            let board = self.doc.boards.get(self.ai.board());
+            match (session.patch.as_ref(), board) {
+                (Some(patch), Some(board)) => patch
+                    .moves
+                    .iter()
+                    .filter_map(|(id, _)| board.shape_index_by_id(*id))
+                    .map(crate::canvas::ItemId::Shape)
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
         for (output_key, out) in self.outputs.iter_mut() {
             let had_panel = out.overlay.ai.is_some();
             let had_preview = out.overlay.ai_preview.is_some();
             if *output_key != key {
                 out.overlay.ai = None;
                 out.overlay.ai_preview = None;
+                out.overlay.ai_preview_skip.clear();
             }
             if had_panel || had_preview {
                 out.transient_dirty = true;
@@ -2260,6 +2278,7 @@ impl App {
         if let Some(out) = self.outputs.get_mut(&key) {
             out.overlay.ai = Some(view);
             out.overlay.ai_preview = preview;
+            out.overlay.ai_preview_skip = preview_skip;
             out.ai_damage = Some(
                 crate::render::ai_panel_layout(
                     (out.width as f32, out.height as f32),
@@ -2404,12 +2423,29 @@ impl App {
                 seed.frame.y + seed.frame.h / 2.0,
             ));
         }
+        // A selection-scope request describes the elements it holds, so a reply can name them instead of
+        // redrawing them. A board scope has nothing to name.
+        let manifest = if self.ai.scope() == crate::ai::Scope::Selection {
+            let ids = seed
+                .as_ref()
+                .map(|seed| seed.shapes.clone())
+                .unwrap_or_default();
+            self.doc
+                .boards
+                .get(&board)
+                .map(|ann| crate::patch::Manifest::of_ids(ann, &ids))
+                .filter(|manifest| !manifest.is_empty())
+        } else {
+            None
+        };
         {
             let session = self.ai.session_mut();
             session.anchor = anchor;
             session.room = room;
             session.color = color;
             session.seed = seed;
+            session.manifest = manifest;
+            session.patch = None;
             session.place = None;
             session.preview = None;
             session.error = None;
@@ -2531,6 +2567,13 @@ impl App {
         }
         let text = last.text.clone();
         let streaming = last.streaming;
+        // A selection-scope request carries the elements it held, and its answer rearranges them rather
+        // than drawing a new diagram. The manifest is read here, not at the panel's open: it is what the
+        // request described.
+        if let Some(manifest) = self.ai.session().manifest.clone() {
+            self.refresh_ai_patch(&text, &manifest, streaming);
+            return;
+        }
         let failure = "AI did not return a valid Mermaid mindmap".to_string();
         let mermaid = crate::ai::extract_mermaid(&text);
         // The syntax says what is written — a mind map, a flowchart, a timeline, a quadrant chart — and the
@@ -2899,7 +2942,159 @@ impl App {
     /// Write the preview into its board as one change: the diagram this conversation placed last time
     /// is removed, the new one appended, and the whole replacement is one undo step. The board is the
     /// one the conversation was started on, never the one that happens to be on screen now.
+    /// Read a selection-scope answer as a patch: the same mermaid tree, with nodes that name the
+    /// elements the request listed. Nothing is committed here; the preview is what the frame draws over
+    /// the still-committed originals.
+    fn refresh_ai_patch(&mut self, text: &str, manifest: &crate::patch::Manifest, streaming: bool) {
+        let Some(mermaid) = crate::ai::extract_mermaid(text) else {
+            return;
+        };
+        let parsed = match crate::ai::parse_diagram(&mermaid) {
+            Ok(parsed) => parsed,
+            Err(why) => {
+                if !streaming {
+                    let session = self.ai.session_mut();
+                    session.error = Some(why);
+                    session.patch = None;
+                    session.preview = None;
+                    self.refresh_ai();
+                    self.dirty = true;
+                }
+                return;
+            }
+        };
+        let board_name = self.ai.board().to_string();
+        let Some(frame) = self.ai.session().seed.as_ref().map(|seed| seed.frame) else {
+            return;
+        };
+        let preference = crate::ai::layout_directive(&mermaid);
+        let Some(board) = self.doc.boards.get(&board_name) else {
+            return;
+        };
+        let renderer = &mut self.renderer;
+        let plan = crate::patch::plan(
+            &parsed.tree,
+            manifest,
+            board,
+            frame,
+            preference,
+            &mut |text, size, wrap| renderer.measure_text(text, size, wrap),
+        );
+        match plan {
+            Ok(patch) => {
+                let preview = board.patched_preview(&patch.moves, &patch.labels);
+                let session = self.ai.session_mut();
+                session.patch = Some(patch);
+                session.preview = Some(preview);
+                session.error = None;
+            }
+            Err(why) => {
+                if !streaming {
+                    let session = self.ai.session_mut();
+                    session.error = Some(why.clone());
+                    session.patch = None;
+                    session.preview = None;
+                    log(&format!("ai: patch refused - {why}"));
+                }
+            }
+        }
+        self.refresh_ai();
+        self.dirty = true;
+    }
+
+    /// Commit a patch: move the named shapes and rewrite the named labels, as one undo step, and select
+    /// what moved so the next action acts on it.
+    fn commit_ai_patch(&mut self) {
+        let Some(patch) = self.ai.session().patch.clone() else {
+            return;
+        };
+        // An answer that asks for nothing (the arrangement is already there) is not a change.
+        if patch.is_empty() {
+            self.ai.clear_preview();
+            self.ai.session_mut().patch = None;
+            self.refresh_ai();
+            return;
+        }
+        let board_name = self.ai.board().to_string();
+        let before = self.doc.clone();
+        let Some(board) = self.doc.boards.get_mut(&board_name) else {
+            self.ai.session_mut().error =
+                Some(format!("the AI patch's board '{board_name}' is gone"));
+            self.refresh_ai();
+            return;
+        };
+        let mut box_: Option<Rect> = board.apply_patch(&patch.moves, &patch.labels);
+        // A rewritten label is re-centred on its container with the renderer's own measurement, so the
+        // committed text sits where the preview drew it.
+        for (id, _) in &patch.labels {
+            let (Some(index), Some(shape_index)) =
+                (board.bound_text_index(*id), board.shape_index_by_id(*id))
+            else {
+                continue;
+            };
+            let item = board.texts[index].clone();
+            let shape = board.shapes[shape_index].clone();
+            let placed = self.renderer.place_bound_text(&item, &shape);
+            let text = ItemId::Text(index);
+            if let Some(part) = crate::canvas::item_bounds(board, text) {
+                box_ = Some(box_.map_or(part, |boxed| boxed.union(part)));
+            }
+            board.texts[index] = placed;
+            if let Some(part) = crate::canvas::item_bounds(board, text) {
+                box_ = Some(box_.map_or(part, |boxed| boxed.union(part)));
+            }
+        }
+        if let Some(synced) = board.sync_connectors() {
+            box_ = Some(box_.map_or(synced, |boxed| boxed.union(synced)));
+        }
+        let selected: Vec<ItemId> = patch
+            .moves
+            .iter()
+            .filter_map(|(id, _)| board.shape_index_by_id(*id))
+            .map(ItemId::Shape)
+            .collect();
+        let shown: Vec<u32> = self
+            .outputs
+            .iter()
+            .filter(|(_, out)| out.board() == board_name)
+            .map(|(key, _)| *key)
+            .collect();
+        if !shown.is_empty() && self.tool != Tool::Selection {
+            self.set_tool(Tool::Selection);
+        }
+        for key in shown {
+            if let Some(out) = self.outputs.get_mut(&key) {
+                out.overlay.selection = Some(Selection {
+                    items: selected.clone(),
+                    transform: None,
+                });
+                out.transient_dirty = true;
+            }
+        }
+        self.undo.record(before, &self.doc);
+        match (self.ai.output, box_) {
+            (Some(key), Some(box_)) if self.outputs.contains_key(&key) => {
+                self.doc_changed_at(key, box_)
+            }
+            _ => self.doc_changed(),
+        }
+        self.ai.clear_preview();
+        self.ai.session_mut().patch = None;
+        self.ai.session_mut().follow = true;
+        self.refresh_ai();
+        log(&format!(
+            "ai: rearranged {} element(s) in place",
+            selected.len()
+        ));
+    }
+
     fn commit_ai_preview(&mut self) {
+        // A patch moves what is already on the board, so it commits in place: the ids, the bound labels
+        // and the lines stay where the rest of the program expects them.
+        if self.ai.session().patch.is_some() {
+            self.commit_ai_patch();
+            return;
+        }
         let Some(preview) = self.ai.session_mut().preview.take() else {
             return;
         };
@@ -6297,6 +6492,9 @@ impl App {
             skip.extend_from_slice(selection.live());
         }
         skip.extend(out.overlay.connectors.iter().map(LiveConnector::id));
+        // The committed elements a patch preview stands in for: the overlay paints their moved copies,
+        // and the raster must not paint the originals underneath them.
+        skip.extend_from_slice(&out.overlay.ai_preview_skip);
         let damage = if out.dirty || out.last_buffer != Some(idx) || text_needs_full {
             None
         } else if let Some(pending) = out.pending {
