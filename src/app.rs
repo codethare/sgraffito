@@ -409,6 +409,9 @@ pub struct Rename {
 #[derive(Default)]
 struct Folds {
     hover: Option<(ToolbarAction, Instant)>,
+    /// A press that has ended, kept painted for one `TOOLBAR_ANIM`: a click can go down and up between
+    /// two frames, and a block whose press fill was never drawn reads as a button that did nothing.
+    press: Option<(ToolbarAction, Instant)>,
     panel: Option<(ToolbarAction, Instant)>,
     palette: Option<(Palette, Instant)>,
     rename: Option<(Rename, Instant)>,
@@ -420,6 +423,7 @@ impl Folds {
     fn moving(&self, now: Instant) -> bool {
         let moving = |since: Instant| fold_moving(since, now);
         self.hover.is_some_and(|(_, since)| moving(since))
+            || self.press.is_some_and(|(_, since)| moving(since))
             || self.panel.is_some_and(|(_, since)| moving(since))
             || self.palette.is_some_and(|(_, since)| moving(since))
             || self
@@ -436,6 +440,10 @@ impl Folds {
         let mut settled = Settled::default();
         if self.hover.is_some_and(|(_, since)| landed(since)) {
             self.hover = None;
+            settled.rail = true;
+        }
+        if self.press.is_some_and(|(_, since)| landed(since)) {
+            self.press = None;
             settled.rail = true;
         }
         if self.panel.is_some_and(|(_, since)| landed(since)) {
@@ -1166,6 +1174,10 @@ impl App {
                     (None, Some((hover, since))) => (Some(hover), fold_grow(Some(since), now)),
                     (None, None) => (None, 1.0),
                 };
+                let pressed = pressed_face(
+                    self.toolbar_pressed,
+                    self.folds.press.filter(|(_, since)| folding(*since)),
+                );
                 let panel = self.panel_owner().or(self
                     .folds
                     .panel
@@ -1182,7 +1194,7 @@ impl App {
                     color: crate::config::current().colors[self.color_idx].clone(),
                     size: self.active_size(),
                     hover,
-                    pressed: self.toolbar_pressed,
+                    pressed,
                     grow,
                     panel_grow: self.panel_grow(now, closing),
                     more: self.more || panel == Some(ToolbarAction::More),
@@ -3603,6 +3615,14 @@ impl App {
     pub(crate) fn set_toolbar_pressed(&mut self, pressed: Option<ToolbarAction>) {
         if self.toolbar_pressed == pressed {
             return;
+        }
+        // A click is a press and a release inside one frame: the press fill would be set and cleared
+        // before anything was drawn, and the block would read as a button that did nothing. The fill
+        // is therefore kept for one `TOOLBAR_ANIM` after the release, as a flat colour — a token flash,
+        // not a fade, because the rail's other transitions move a surface rather than change its ink.
+        match (self.toolbar_pressed, pressed) {
+            (Some(ended), None) => self.folds.press = Some((ended, Instant::now())),
+            _ => self.folds.press = None,
         }
         self.toolbar_pressed = pressed;
         self.refresh_toolbar_hover();
@@ -6973,6 +6993,16 @@ pub fn hover_grow(started: Option<Instant>, now: Instant) -> f32 {
 /// ran through zero would leave the surface gone with a third of the transition still to run. What a
 /// close keeps from the vocabulary is the length and the decelerating landing — the release the zoom
 /// settles on — so the way out is quick off the mark and sets itself down rather than being cut.
+/// The block a frame paints as pressed: the one held now, or the one a click has just let go of,
+/// kept for one `TOOLBAR_ANIM` because a click can begin and end between two frames. Apart from the
+/// clocks so the rule can be asked without an `App`.
+pub fn pressed_face(
+    live: Option<ToolbarAction>,
+    linger: Option<(ToolbarAction, Instant)>,
+) -> Option<ToolbarAction> {
+    live.or(linger.map(|(action, _)| action))
+}
+
 pub fn fold_grow(since: Option<Instant>, now: Instant) -> f32 {
     let Some(since) = since else {
         return 0.0;
@@ -7501,6 +7531,30 @@ mod tests {
     /// The surfaces folding back are dropped one by one, each on its own clock, and only a fold that
     /// has landed is dropped: settling early would cut an animation short, settling late would leave a
     /// surface drawn at nothing on the screen.
+    /// A click can begin and end between two frames, so the press face outlives the release by one
+    /// `TOOLBAR_ANIM`: without it the fill was on screen for a single frame, which is not a response a
+    /// person reads as one.
+    #[test]
+    fn a_click_keeps_its_press_face_after_the_pointer_let_go() {
+        let now = Instant::now();
+        let more = Some(ToolbarAction::More);
+        assert_eq!(pressed_face(more, None), more, "a held press lost its face");
+        assert_eq!(
+            pressed_face(None, Some((ToolbarAction::More, now))),
+            more,
+            "a click dropped its face when the pointer let go"
+        );
+        assert_eq!(pressed_face(None, None), None);
+        // The held block wins over a linger, so two presses cannot paint one block for another.
+        assert_eq!(
+            pressed_face(
+                Some(ToolbarAction::Boards),
+                Some((ToolbarAction::More, now))
+            ),
+            Some(ToolbarAction::Boards)
+        );
+    }
+
     #[test]
     fn a_fold_group_lands_its_surfaces_one_at_a_time() {
         let start = Instant::now();
@@ -7516,6 +7570,7 @@ mod tests {
         };
         let mut folds = Folds {
             hover: Some((ToolbarAction::Boards, at(0))),
+            press: Some((ToolbarAction::More, at(0))),
             panel: Some((ToolbarAction::Boards, at(0))),
             palette: Some((Palette::Stroke, at(0))),
             rename: Some((rename, at(0))),

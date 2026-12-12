@@ -3479,8 +3479,7 @@ impl Renderer {
                             block,
                             square,
                             scale,
-                            hovered,
-                            pressed,
+                            face_wash(control.block.active, hovered, pressed),
                             Some(&config::current().colors[*index]),
                         );
                         // The chip is the colour itself, so the badge takes the ink a note on that
@@ -3496,8 +3495,7 @@ impl Renderer {
                         block,
                         square,
                         scale,
-                        hovered,
-                        pressed,
+                        face_wash(control.block.active, hovered, pressed),
                         fill.map(|index| config::current().colors[index].as_str()),
                     ),
                     mark => {
@@ -3531,13 +3529,7 @@ impl Renderer {
                         } else if control.block.active {
                             round_rect(pixmap, block, radius, parse_hex(TOOLBAR_ACCENT), None);
                         } else if pressed {
-                            round_rect(
-                                pixmap,
-                                block,
-                                radius,
-                                parse_hex(TOOLBAR_PRESS_FILL),
-                                None,
-                            );
+                            round_rect(pixmap, block, radius, parse_hex(TOOLBAR_PRESS_FILL), None);
                         } else if hovered {
                             round_rect(pixmap, block, radius, parse_hex(TOOLBAR_HOVER_FILL), None);
                         }
@@ -3553,7 +3545,13 @@ impl Renderer {
                             } else {
                                 TOOLBAR_HOVER_FILL
                             };
-                            round_rect(pixmap, square, TOOLBAR_RADIUS * scale, parse_hex(wash), None);
+                            round_rect(
+                                pixmap,
+                                square,
+                                TOOLBAR_RADIUS * scale,
+                                parse_hex(wash),
+                                None,
+                            );
                         }
                         // What the block draws stays where it is and the capsule grows to its right,
                         // so the block reads as the same square, stretched. An icon or the readout's
@@ -3942,8 +3940,11 @@ impl Renderer {
                 scale,
                 index.map(|index| colors[index].as_str()),
                 false,
-                toolbar.hover == Some(action),
-                toolbar.pressed == Some(action),
+                face_wash(
+                    false,
+                    toolbar.hover == Some(action),
+                    toolbar.pressed == Some(action),
+                ),
             );
             // Only the stroke palette has keys: a fill colour is picked from this card alone.
             if strip.palette == Palette::Stroke
@@ -6938,8 +6939,7 @@ fn draw_swatch(
     block: Rect,
     square: Rect,
     scale: f32,
-    hovered: bool,
-    pressed: bool,
+    wash: Option<&'static str>,
     colour: Option<&str>,
 ) {
     let radius = if control.stretched {
@@ -6956,15 +6956,21 @@ fn draw_swatch(
             Some((parse_hex(TOOLBAR_BLOCK_EDGE), TOOLBAR_HAIRLINE * scale)),
         );
     }
-    draw_chip(
-        pixmap,
-        square,
-        scale,
-        colour,
-        control.block.active,
-        hovered,
-        pressed,
-    );
+    draw_chip(pixmap, square, scale, colour, control.block.active, wash);
+}
+
+/// The wash a block's face takes under the pointer: the selection outranks the press, and the press the
+/// hover. One rule, so a swatch and a block cannot answer a press differently.
+fn face_wash(active: bool, hovered: bool, pressed: bool) -> Option<&'static str> {
+    if active {
+        None
+    } else if pressed {
+        Some(TOOLBAR_PRESS_FILL)
+    } else if hovered {
+        Some(TOOLBAR_HOVER_FILL)
+    } else {
+        None
+    }
 }
 
 /// One colour chip: the square, the edge that marks it, and — for no fill — the slash that says so.
@@ -6975,18 +6981,8 @@ fn draw_chip(
     scale: f32,
     colour: Option<&str>,
     active: bool,
-    hovered: bool,
-    pressed: bool,
+    wash: Option<&'static str>,
 ) {
-    let wash = if active {
-        None
-    } else if pressed {
-        Some(TOOLBAR_PRESS_FILL)
-    } else if hovered {
-        Some(TOOLBAR_HOVER_FILL)
-    } else {
-        None
-    };
     if let Some(wash) = wash {
         round_rect(
             pixmap,

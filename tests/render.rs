@@ -6311,5 +6311,3 @@ fn a_cached_frame_with_damage_still_paints_the_hint() {
         "the second frame painted {painted} hint pixels"
     );
 }
-
-
