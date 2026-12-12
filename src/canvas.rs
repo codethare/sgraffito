@@ -1192,7 +1192,11 @@ impl Board {
     /// Repel every closed shape the run does not hold out of its way, leaving the run itself where
     /// `space_even` put it.
     ///
-    /// A press nudges; it does not rearrange. Each shape in the way leaves by the shorter of its two
+    /// A press nudges; it does not rearrange. A shape that fits in the gap between two of the run's
+    /// boxes is not in the way — it is measured against the boxes it touches, not against the outline
+    /// the run sweeps — so a press never flings something out of a gap it never entered.
+    ///
+    /// Each shape in the way leaves by the shorter of its two
     /// exits — along the run's own axis when that is short enough, because a nudge along the row
     /// keeps every row where it was, and across it otherwise, where a wide shape clears the run's
     /// height instead of its width. A move may not land the shape on another: a neighbour it would
@@ -1208,21 +1212,22 @@ impl Board {
         let mut shifts: Vec<(ItemId, [f32; 2])> = Vec::new();
         let mut damage: Option<Rect> = None;
         for _ in 0..SPACE_REPEL_ROUNDS {
-            // Against the whole run, not one participant: a shape under the middle of the row has to
-            // leave the row, and measuring it against one box would walk it between two of them.
-            let Some(own) = run.iter().try_fold(None, |acc, id| {
-                let box_ = item_bounds(self, *id)?;
-                Some(Some(acc.map_or(box_, |seen: Rect| seen.union(box_))))
-            }) else {
+            let run_boxes: Vec<(ItemId, Rect)> = run
+                .iter()
+                .filter_map(|id| Some((*id, item_bounds(self, *id)?)))
+                .collect();
+            if run_boxes.is_empty() {
                 break;
-            };
-            let Some(own) = own else {
-                break;
-            };
+            }
             let touching: Vec<ItemId> = self
                 .closed_items()
                 .into_iter()
-                .filter(|(id, box_)| !run.contains(id) && own.intersects(box_.grown(clearance)))
+                .filter(|(id, box_)| {
+                    !run.contains(id)
+                        && run_boxes
+                            .iter()
+                            .any(|(_, own)| own.intersects(box_.grown(clearance)))
+                })
                 .map(|(id, _)| id)
                 .collect();
             if touching.is_empty() {
@@ -1233,10 +1238,21 @@ impl Board {
                 let Some(box_) = item_bounds(self, other) else {
                     continue;
                 };
-                if !own.intersects(box_.grown(clearance)) {
-                    // An earlier shape this round already took its place.
+                // Only the boxes of the run this shape is actually in the way of. A shape that fits in
+                // the gap between two of them touches neither, and its shortest way out is no way at
+                // all; one that spans the gap touches both, so it is measured against the pair and
+                // cannot be walked between them.
+                let cluster: Vec<(ItemId, Rect)> = run_boxes
+                    .iter()
+                    .filter(|(_, own)| own.intersects(box_.grown(clearance)))
+                    .map(|(id, own)| (*id, *own))
+                    .collect();
+                let Some(own) = cluster.iter().fold(None, |acc: Option<Rect>, (_, own)| {
+                    Some(acc.map_or(*own, |seen| seen.union(*own)))
+                }) else {
                     continue;
-                }
+                };
+                let cleared: Vec<ItemId> = cluster.iter().map(|(id, _)| *id).collect();
                 // Both ways out on both axes, shortest first, the run's own axis on a tie: a nudge
                 // along the row keeps every row where it was, a slip across keeps the row's order.
                 let mut ways: Vec<(usize, f32, f32, usize)> = [(axis, 0), (1 - axis, 1)]
@@ -1251,7 +1267,14 @@ impl Board {
                 let Some((side, distance, sign, _)) =
                     ways.into_iter().find(|(side, distance, sign, _)| {
                         *distance <= SPACE_REPEL_LIMIT
-                            && !self.is_taken(*side, *sign * *distance, other, run, box_, clearance)
+                            && !self.is_taken(
+                                *side,
+                                *sign * *distance,
+                                other,
+                                &cleared,
+                                box_,
+                                clearance,
+                            )
                     })
                 else {
                     // Every way out is out of reach or lands on something: leave this one alone.
@@ -1282,21 +1305,23 @@ impl Board {
         damage.map(|box_| (shifts, box_))
     }
 
-    /// Whether moving `other` by `d` along `side` would land it within `clearance` of a closed shape
-    /// that is neither the run nor the shape itself.
+    /// Whether moving `other` by `d` along `side` would land it within `clearance` of a closed shape it
+    /// may not touch: anything but the shape itself and the run boxes whose way out `d` was measured to
+    /// clear. The rest of the run still counts, so an exit that clears one box by landing on another is
+    /// a dead end.
     fn is_taken(
         &self,
         side: usize,
         d: f32,
         other: ItemId,
-        run: &[ItemId],
+        cleared: &[ItemId],
         box_: Rect,
         clearance: f32,
     ) -> bool {
         let landing = translated(box_, side, d);
         self.closed_items()
             .into_iter()
-            .filter(|(id, _)| *id != other && !run.contains(id))
+            .filter(|(id, _)| *id != other && !cleared.contains(id))
             .any(|(_, bystander)| landing.intersects(bystander.grown(clearance)))
     }
 

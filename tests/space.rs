@@ -420,6 +420,26 @@ fn a_shape_inside_the_run_leaves_the_row() {
     );
 }
 
+/// A shape small enough to sit in the gap the run leaves touches none of the selected boxes, so the
+/// shortest distance that would clear the run is zero: a press may not fling it out of the gap.
+#[test]
+fn a_shape_that_fits_a_gap_is_not_flung_out_of_it() {
+    let mut board = board(vec![
+        rect(1, 0.0, 40.0),
+        rect(2, 60.0, 40.0),
+        // Ten wide, inside the 32 px gap the run is about to close around it, touching neither box.
+        shape(3, ShapeKind::Rect, [44.0, 20.0], [54.0, 40.0]),
+    ]);
+    let selected = [item(0), item(1)];
+    let before = box_of(&board, 2);
+    assert!(board.space_even(&selected, false, SPACE_GAP).is_some());
+    assert_eq!(
+        box_of(&board, 2),
+        before,
+        "a shape that fits the gap was moved"
+    );
+}
+
 /// With nothing in the way, only the selected shapes move: `space` does not tidy the rest of the
 /// board as a side effect.
 #[test]
@@ -708,9 +728,16 @@ fn an_out_of_reach_shape_does_not_stop_the_others() {
 #[test]
 fn every_shape_in_the_way_is_seen_to_in_one_press() {
     let mut shapes = vec![rect(1, 0.0, 80.0), rect(2, 400.0, 80.0)];
-    // Nine shallow tabs along the run's bottom edge, each one a short step down.
+    // Nine shallow tabs along the run's bottom edge, each one a short step out. Five sit under the
+    // first box of the packed run and four under the second: a tab small enough to sit in the 32 px
+    // gap touches neither box, so it is not in the way and this test would be asserting the wrong
+    // thing about it. Which way each one leaves is the shortest exit's business, tested elsewhere.
+    let under = |index: usize| match index {
+        0..5 => 148.0 + index as f32 * 16.0,
+        _ => 262.0 + (index - 5) as f32 * 16.0,
+    };
     for index in 0..9 {
-        let x = 160.0 + index as f32 * 18.0;
+        let x = under(index);
         shapes.push(shape(
             3 + index as u64,
             ShapeKind::Rect,
@@ -725,7 +752,7 @@ fn every_shape_in_the_way_is_seen_to_in_one_press() {
     for (index, was) in before.iter().enumerate() {
         let now = box_of(&board, index + 2);
         assert!(
-            now.y > was.y + 1.0,
+            now != *was,
             "tab {index} was left in the way: {was:?} -> {now:?}"
         );
     }
