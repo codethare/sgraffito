@@ -321,10 +321,13 @@ pub fn plan(
         bounds.y += shift[1];
         let grown = frame.grown(SPACE_GAP);
         // A result that fits the frame (plus one gap) wins; when none fits, the one that overflows least.
-        let overflow = (bounds.x - grown.x)
-            .max(grown.x + grown.w - (bounds.x + bounds.w))
-            .max(bounds.y - grown.y)
-            .max(grown.y + grown.h - (bounds.y + bounds.h))
+        // How far the arrangement reaches past the frame, on whichever side reaches farthest. Each term
+        // is positive only when that edge is outside: a box well inside scores zero, not its distance
+        // from the edge, so a reading that fits is never beaten by one that sprawls.
+        let overflow = (grown.x - bounds.x)
+            .max(bounds.x + bounds.w - (grown.x + grown.w))
+            .max(grown.y - bounds.y)
+            .max(bounds.y + bounds.h - (grown.y + grown.h))
             .max(0.0);
         // Fitting first; then the rule that no edge may cut through a shape; then a reading that does not
         // weave the bound lines; then the narrowest. The piercing count is taken on the board as it would be
@@ -776,7 +779,12 @@ mod tests {
             })
             .collect();
         let (a, b) = (placed[0], placed[1]);
-        let apart = a.x + a.w <= b.x + 0.5 || b.x + b.w <= a.x + 0.5;
+        // Either axis will do: which way the pair is laid out is the reading's business, and the frame is
+        // too short for the two of them side by side.
+        let apart = a.x + a.w <= b.x + 0.5
+            || b.x + b.w <= a.x + 0.5
+            || a.y + a.h <= b.y + 0.5
+            || b.y + b.h <= a.y + 0.5;
         assert!(apart, "two large elements still overlap: {a:?} {b:?}");
     }
 

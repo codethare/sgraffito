@@ -330,3 +330,53 @@ fn a_connector_cannot_be_a_patch_target() {
     .expect_err("a connector was accepted as a target");
     assert!(why.contains('3'), "{why}");
 }
+
+/// An arrangement that fits the selection's frame wins over one that does not, so nothing a patch
+/// moves is left outside the frame the user selected (plus one gap).
+#[test]
+fn a_patch_lands_inside_the_frame_when_a_reading_fits() {
+    let mut board = board(vec![
+        shape(1, ShapeKind::Rect, [0.0, 0.0], [80.0, 150.0]),
+        shape(2, ShapeKind::Rect, [260.0, 0.0], [410.0, 150.0]),
+        shape(3, ShapeKind::Rect, [520.0, 0.0], [760.0, 80.0]),
+        shape(4, ShapeKind::Rect, [0.0, 200.0], [80.0, 350.0]),
+    ]);
+    for i in 1..=4u64 {
+        board.texts.push(label(i, &format!("R{i}"), 0.0, 0.0));
+    }
+    // A decomposition three levels deep: the rules allow a tree and a ring, and the ring is wider.
+    let reply = "mindmap\n  #1 R1\n    #2 B0\n      #3 L0\n      #4 L1\n";
+    let parsed = sgraffito::ai::parse_diagram(reply).expect("parses");
+    let ids: Vec<ItemId> = (0..4).map(ItemId::Shape).collect();
+    let manifest = Manifest::of(&board, &ids);
+    let frame = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 300.0,
+        h: 600.0,
+    };
+    let mut measure =
+        |text: &str, _: f32, _: Option<f32>| (14.0 * text.chars().count() as f32, 24.0f32);
+    let patch = sgraffito::patch::plan(&parsed.tree, &manifest, &board, frame, None, &mut measure)
+        .expect("no plan");
+    let grown = frame.grown(sgraffito::canvas::SPACE_GAP);
+    let inside = |box_: Rect| {
+        box_.x >= grown.x - 0.01
+            && box_.y >= grown.y - 0.01
+            && box_.x + box_.w <= grown.x + grown.w + 0.01
+            && box_.y + box_.h <= grown.y + grown.h + 0.01
+    };
+    assert!(
+        inside(patch.bounds),
+        "the arrangement landed {}x{} at ({}, {}), outside the frame grown by one gap",
+        patch.bounds.w,
+        patch.bounds.h,
+        patch.bounds.x,
+        patch.bounds.y
+    );
+    let (after, _skip) = board.patched_preview(&patch.moves, &patch.labels);
+    for i in 0..4 {
+        let box_ = item_bounds(&after, ItemId::Shape(i)).expect("a box");
+        assert!(inside(box_), "shape {i} left the frame: {box_:?}");
+    }
+}
