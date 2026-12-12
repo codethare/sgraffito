@@ -536,6 +536,10 @@ pub struct App {
     pub(crate) toolbar_hover: Option<ToolbarAction>,
     /// When that stretch started, while it is still opening.
     pub(crate) toolbar_hover_since: Option<Instant>,
+    /// The block the pointer went down on and has not released. Held alongside `toolbar_hover`: a press
+    /// paints its own fill, and the block's caption keeps showing, so the press reads as pressed rather
+    /// than as having lost the pointer.
+    pub(crate) toolbar_pressed: Option<ToolbarAction>,
 
     // selection (the selection tool)
     /// The gesture the pointer is dragging, if any. Nothing about a gesture exists until it is
@@ -897,6 +901,7 @@ impl App {
             pointer_over_toolbar: false,
             toolbar_hover: None,
             toolbar_hover_since: None,
+            toolbar_pressed: None,
             gesture: None,
             selection_grab: None,
             note_origin: None,
@@ -1089,6 +1094,7 @@ impl App {
         self.pointer_over_toolbar = false;
         self.toolbar_hover = None;
         self.toolbar_hover_since = None;
+        self.toolbar_pressed = None;
         self.sync_text_input();
         self.mode = mode;
         // The surfaces are new, so there is nothing for a transition to play on: the rail, its
@@ -1176,6 +1182,7 @@ impl App {
                     color: crate::config::current().colors[self.color_idx].clone(),
                     size: self.active_size(),
                     hover,
+                    pressed: self.toolbar_pressed,
                     grow,
                     panel_grow: self.panel_grow(now, closing),
                     more: self.more || panel == Some(ToolbarAction::More),
@@ -1488,8 +1495,9 @@ impl App {
         self.more = open;
         self.delete_confirm = None;
         self.panel_open_since = self.panel_opening(ToolbarAction::More, open);
-        self.toolbar_hover = None;
-        self.toolbar_hover_since = None;
+        // The hover is kept: opening a panel is what a press does, and a press keeps the block it is on
+        // lit (`toolbar_pressed`) with its caption. Dropping the hover here made the block go bare for
+        // the whole hold, because the block is not active yet.
         self.refresh_toolbar();
     }
 
@@ -1506,8 +1514,7 @@ impl App {
             self.delete_confirm = None;
         }
         self.panel_open_since = self.panel_opening(ToolbarAction::Boards, open);
-        self.toolbar_hover = None;
-        self.toolbar_hover_since = None;
+        // Kept for the reason `set_more` keeps it.
         self.refresh_toolbar();
     }
 
@@ -3587,6 +3594,17 @@ impl App {
         };
         self.toolbar_hover = hover;
         self.toolbar_hover_since = hover.map(|_| Instant::now());
+        self.refresh_toolbar_hover();
+    }
+
+    /// The pointer went down on a rail block, or came back up: the block paints a press fill while it
+    /// is held. Set before the block's action runs and cleared on release, cancel and leave, so a press
+    /// that opens a panel or switches mode still reads as a press.
+    pub(crate) fn set_toolbar_pressed(&mut self, pressed: Option<ToolbarAction>) {
+        if self.toolbar_pressed == pressed {
+            return;
+        }
+        self.toolbar_pressed = pressed;
         self.refresh_toolbar_hover();
     }
 

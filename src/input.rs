@@ -780,6 +780,7 @@ impl PointerHandler for App {
                     self.end_pan();
                     self.pinch_end();
                     self.set_toolbar_hover(None);
+                    self.set_toolbar_pressed(None);
                     self.set_card_hover(key, None);
                     self.hover_palette(None);
                     self.pointer_over_toolbar = false;
@@ -1292,6 +1293,9 @@ impl App {
             }
         }
         if let Some(action) = self.toolbar_hit(key, x, y) {
+            // The press is painted before its action runs: the action may close a panel or switch the
+            // mode, and the block still has to read as pressed until the pointer comes up.
+            self.set_toolbar_pressed(Some(action));
             // The rows were drawn from the list as it stands, and committing a name can re-sort it, so
             // the board the press means is named before the commit moves anything.
             let board = board_index(action).and_then(|index| self.doc.names().nth(index).cloned());
@@ -1309,6 +1313,8 @@ impl App {
             self.apply_toolbar_action_on(Some(*key), action, board);
             return;
         }
+        // A press off the rail ends any press a rail block was holding.
+        self.set_toolbar_pressed(None);
         // A press anywhere else is a press outside the name too, and it commits it before it applies.
         self.commit_rename();
         // A press anywhere else is a press outside the menu, and clicking outside a menu dismisses it. This
@@ -1842,6 +1848,8 @@ impl App {
     }
 
     fn pointer_release(&mut self, key: &u32) {
+        // The block's press fill lives exactly as long as the press does.
+        self.set_toolbar_pressed(None);
         if self.ai.pointer_captured {
             self.ai.pointer_captured = false;
             return;

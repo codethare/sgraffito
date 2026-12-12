@@ -139,6 +139,10 @@ const TOOLBAR_NO_FILL_FILL: &str = "#ffffff2e";
 /// The wash a hovered button of a board's row takes. White rather than the accent: on the row of the
 /// board this screen shows the capsule is accent-filled, and an accent ring there is invisible.
 const TOOLBAR_HOVER_FILL: &str = "#ffffff3d";
+/// The block under a press. The accent at a little over half opacity, close to the selected fill
+/// without claiming to be it: a press is a step between hovering and being selected, and a block whose
+/// action opens a panel would otherwise go bare for as long as it is held.
+const TOOLBAR_PRESS_FILL: &str = "#0a84ff8c";
 const TOOLBAR_CARD_EDGE: &str = "#ffffff59";
 const TOOLBAR_CARD_SHADOW: &str = "#00000073";
 pub const TOOLBAR_SHADOW_REACH: f32 = 2.0;
@@ -3446,6 +3450,11 @@ impl Renderer {
                 };
                 let hovered =
                     control.block.action.is_some() && control.block.action == toolbar.hover;
+                // A block already selected keeps its accent: `active` outranks the press, so a tool
+                // that is armed shows the stronger fill whether or not the pointer is holding it.
+                let pressed = !control.block.active
+                    && control.block.action.is_some()
+                    && control.block.action == toolbar.pressed;
                 if matches!(
                     control.block.action,
                     Some(ToolbarAction::More | ToolbarAction::Ai)
@@ -3471,6 +3480,7 @@ impl Renderer {
                             square,
                             scale,
                             hovered,
+                            pressed,
                             Some(&config::current().colors[*index]),
                         );
                         // The chip is the colour itself, so the badge takes the ink a note on that
@@ -3487,6 +3497,7 @@ impl Renderer {
                         square,
                         scale,
                         hovered,
+                        pressed,
                         fill.map(|index| config::current().colors[index].as_str()),
                     ),
                     mark => {
@@ -3498,6 +3509,14 @@ impl Renderer {
                             // second capsule and border on top of that card.
                             if control.block.active {
                                 round_rect(pixmap, block, radius, parse_hex(TOOLBAR_ACCENT), None);
+                            } else if pressed {
+                                round_rect(
+                                    pixmap,
+                                    block,
+                                    radius,
+                                    parse_hex(TOOLBAR_PRESS_FILL),
+                                    None,
+                                );
                             } else if hovered {
                                 round_rect(
                                     pixmap,
@@ -3511,21 +3530,30 @@ impl Renderer {
                             round_rect(pixmap, block, radius, parse_hex(TOOLBAR_BLOCK_FILL), None);
                         } else if control.block.active {
                             round_rect(pixmap, block, radius, parse_hex(TOOLBAR_ACCENT), None);
+                        } else if pressed {
+                            round_rect(
+                                pixmap,
+                                block,
+                                radius,
+                                parse_hex(TOOLBAR_PRESS_FILL),
+                                None,
+                            );
                         } else if hovered {
                             round_rect(pixmap, block, radius, parse_hex(TOOLBAR_HOVER_FILL), None);
                         }
-                        if hovered
+                        // A stretched block paints its square, not its capsule: the capsule is the
+                        // caption's, and the face the pointer and the press are on is the square.
+                        if (hovered || pressed)
                             && !control.block.active
                             && control.block.column == 0
                             && control.stretched
                         {
-                            round_rect(
-                                pixmap,
-                                square,
-                                TOOLBAR_RADIUS * scale,
-                                parse_hex(TOOLBAR_HOVER_FILL),
-                                None,
-                            );
+                            let wash = if pressed {
+                                TOOLBAR_PRESS_FILL
+                            } else {
+                                TOOLBAR_HOVER_FILL
+                            };
+                            round_rect(pixmap, square, TOOLBAR_RADIUS * scale, parse_hex(wash), None);
                         }
                         // What the block draws stays where it is and the capsule grows to its right,
                         // so the block reads as the same square, stretched. An icon or the readout's
@@ -3915,6 +3943,7 @@ impl Renderer {
                 index.map(|index| colors[index].as_str()),
                 false,
                 toolbar.hover == Some(action),
+                toolbar.pressed == Some(action),
             );
             // Only the stroke palette has keys: a fill colour is picked from this card alone.
             if strip.palette == Palette::Stroke
@@ -6910,6 +6939,7 @@ fn draw_swatch(
     square: Rect,
     scale: f32,
     hovered: bool,
+    pressed: bool,
     colour: Option<&str>,
 ) {
     let radius = if control.stretched {
@@ -6926,7 +6956,15 @@ fn draw_swatch(
             Some((parse_hex(TOOLBAR_BLOCK_EDGE), TOOLBAR_HAIRLINE * scale)),
         );
     }
-    draw_chip(pixmap, square, scale, colour, control.block.active, hovered);
+    draw_chip(
+        pixmap,
+        square,
+        scale,
+        colour,
+        control.block.active,
+        hovered,
+        pressed,
+    );
 }
 
 /// One colour chip: the square, the edge that marks it, and — for no fill — the slash that says so.
@@ -6938,13 +6976,23 @@ fn draw_chip(
     colour: Option<&str>,
     active: bool,
     hovered: bool,
+    pressed: bool,
 ) {
-    if hovered {
+    let wash = if active {
+        None
+    } else if pressed {
+        Some(TOOLBAR_PRESS_FILL)
+    } else if hovered {
+        Some(TOOLBAR_HOVER_FILL)
+    } else {
+        None
+    };
+    if let Some(wash) = wash {
         round_rect(
             pixmap,
             square.grown(2.0 * scale),
             TOOLBAR_RADIUS * scale,
-            parse_hex(TOOLBAR_HOVER_FILL),
+            parse_hex(wash),
             None,
         );
     }
@@ -9775,6 +9823,7 @@ mod tests {
             color: crate::canvas::PALETTE[0].to_string(),
             size: 3.0,
             hover: None,
+            pressed: None,
             grow: 0.0,
             panel_grow: 1.0,
             more: false,
@@ -10089,6 +10138,7 @@ mod tests {
                 color: "#e01b24".to_string(),
                 size: 3.0,
                 hover: None,
+                pressed: None,
                 grow: 1.0,
                 panel_grow: 1.0,
                 more: false,
@@ -10455,6 +10505,7 @@ mod tests {
             color: crate::canvas::PALETTE[0].to_string(),
             size: 3.0,
             hover: None,
+            pressed: None,
             grow: 1.0,
             panel_grow: 1.0,
             more: false,

@@ -40,6 +40,7 @@ fn config_paints_the_palette_and_the_note_border() {
             color: config.colors[0].clone(),
             size: 3.0,
             hover: None,
+            pressed: None,
             grow: 0.0,
             panel_grow: 1.0,
             more: false,

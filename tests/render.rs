@@ -468,6 +468,7 @@ fn toolbar(tool: Tool, color: &'static str, size: f32, hover: Option<ToolbarActi
         color: color.to_string(),
         size,
         hover,
+        pressed: None,
         grow: 1.0,
         panel_grow: 1.0,
         more: false,
@@ -1116,6 +1117,57 @@ fn doc_strokes_of_other_outputs_are_not_drawn() {
         None,
     );
     assert_eq!(ink(&buf), 0);
+}
+
+/// The colour a pixel of a rail frame takes, given the rail's hover and press.
+fn rail_pixel(x: u32, y: u32, state: &Toolbar) -> [u8; 3] {
+    let (w, h) = (900u32, 820u32);
+    let buf = rail_frame(w, h, state, state.hover, state.grow);
+    let i = ((y * w + x) * 4) as usize;
+    [buf[i], buf[i + 1], buf[i + 2]]
+}
+
+#[test]
+fn a_pressed_block_paints_a_fill_and_the_selection_outranks_it() {
+    // A rail press runs its action at once: the panel opens, or the mode changes, and before this the
+    // block went bare for the whole hold because only `active` and `hover` were painted and the press
+    // cleared the hover. The press now has a fill of its own, between hovering and being selected, and
+    // a block that is already selected keeps its accent through the press.
+    let (fw, fh) = (900.0f32, 820.0f32);
+    let mut renderer = Renderer::new();
+    let wheel = rail();
+    let text = ToolbarAction::Tool(Tool::Text);
+    let row = (row_of(&mut renderer, &wheel, fw, fh, text) + 15.0) as u32;
+    // Just inside the block's square, level with its centre: past the corner's radius, left of the icon.
+    // The block's own square: the plate's edge, its hairline, then 6 px of fill before the icon.
+    let x = toolbar_bounds(&wheel, fw, fh).x as u32 + 9;
+    let state = |tool: Tool, hover, pressed| Toolbar {
+        tool,
+        hover,
+        pressed,
+        ..wheel.clone()
+    };
+    let plate = rail_pixel(x, row, &state(Tool::Pen, None, None));
+    let hovered = rail_pixel(x, row, &state(Tool::Pen, Some(text), None));
+    let pressed = rail_pixel(x, row, &state(Tool::Pen, None, Some(text)));
+    let armed = rail_pixel(x, row, &state(Tool::Text, None, Some(text)));
+    // The buffer holds premultiplied colour, and the plate behind a block is black, so the bare block
+    // reads as nothing and each wash is its own channels.
+    assert!(plate.iter().all(|c| *c < 10), "the bare plate is {plate:?}");
+    assert!(
+        hovered[0] > plate[0] + 40 && hovered[0].abs_diff(hovered[2]) < 6,
+        "the hover is not a neutral wash: {hovered:?} over {plate:?}"
+    );
+    assert!(
+        pressed[2] > pressed[0] + 40 && pressed[2] > hovered[2] + 20,
+        "the press is not the accent's blue: {pressed:?} against the hover {hovered:?}"
+    );
+    // Selected outranks pressed: the armed tool's block is the full accent, not the press tint.
+    let full_accent = 255i32 * 0x8c / 0xff;
+    assert!(
+        armed[2] > full_accent as u8,
+        "the selected block lost its accent to the press: {armed:?} against {pressed:?}"
+    );
 }
 
 /// One frame of the rail with the given hover and pop-out progress.
@@ -2610,6 +2662,7 @@ fn a_row_of_the_panel_can_be_clicked_with_the_pointer_on_the_block_that_opened_i
         color: PALETTE[0].to_string(),
         size: 3.0,
         hover: Some(ToolbarAction::More),
+        pressed: None,
         grow: 1.0,
         panel_grow: 1.0,
         more: true,
@@ -5067,6 +5120,7 @@ fn ai_toolbar() -> Toolbar {
         color: PALETTE[0].to_string(),
         size: 3.0,
         hover: None,
+        pressed: None,
         grow: 0.0,
         panel_grow: 1.0,
         more: false,
@@ -6257,3 +6311,5 @@ fn a_cached_frame_with_damage_still_paints_the_hint() {
         "the second frame painted {painted} hint pixels"
     );
 }
+
+

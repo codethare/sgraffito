@@ -4823,6 +4823,9 @@ pub struct Toolbar {
     pub size: f32,
     /// The block under the pointer: it stretches to say what it does.
     pub hover: Option<ToolbarAction>,
+    /// The block the pointer went down on and has not released. It paints a fill of its own, so a block
+    /// whose action opens a panel or switches mode does not go bare for the length of the press.
+    pub pressed: Option<ToolbarAction>,
     /// How far that stretch has opened, 0 to 1. It moves only the capsule's trailing edge and
     /// the text the edge uncovers, so a frame of the transition is a localized repaint.
     pub grow: f32,
