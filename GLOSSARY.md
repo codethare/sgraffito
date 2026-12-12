@@ -57,7 +57,7 @@ _Avoid_: margin, padding, inset
 
 **Card**:
 The controls a **Selection** puts on the canvas: `edit`, `duplicate`, `space`, `move to board` and `ai`. It
-is present exactly while a selection is held, and it folds away when one is given up.
+arrives with a selection and stays through one closing fold after the selection is given up.
 _Avoid_: toolbar, action bar, menu
 
 **Hint**:

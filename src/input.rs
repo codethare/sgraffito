@@ -38,9 +38,8 @@ use crate::canvas::{
     selection_frame_with,
 };
 use crate::render::{
-    action_card_ai_bounds, action_card_bounds, action_card_duplicate_bounds,
-    action_card_edit_bounds, action_card_move_bounds, action_card_space_bounds,
-    closes_panel_on_pick, panel_stays_open, press_dismisses_panel,
+    action_card_bounds, card_control_at, closes_panel_on_pick, panel_stays_open,
+    press_dismisses_panel,
 };
 
 /// The input method's own log, off unless `SGRAFFITO_IM_TRACE` is set: a commit that does not appear is a
@@ -1337,16 +1336,10 @@ impl App {
                 .is_some_and(|out| out.overlay.selection.is_some())
             && action_card_bounds(size).contains(x, y)
         {
-            if action_card_edit_bounds(size).contains(x, y) {
-                self.toggle_linear_edit(*key);
-            } else if action_card_duplicate_bounds(size).contains(x, y) {
-                self.duplicate_on(*key);
-            } else if action_card_move_bounds(size).contains(x, y) {
-                self.open_target(Some(*key), Target::Move);
-            } else if action_card_space_bounds(size).contains(x, y) {
-                self.space_selection(Some(*key));
-            } else if action_card_ai_bounds(size).contains(x, y) {
-                self.open_ai_selection(Some(*key));
+            // The gaps between controls are the card too: a press there is spent on the card rather
+            // than starting a stroke under it.
+            if let Some(control) = card_control_at(size, x, y) {
+                self.apply_card(*key, control);
             }
             return;
         }
@@ -1454,9 +1447,10 @@ impl App {
         // The toolbar is not drawing area: a drag passing over it neither draws under it nor
         // leaves the eraser marker on it, and the pointer takes the toolbar's own shape there.
         let over_toolbar = self.update_toolbar_hover(key, x, y);
-        // The selection card is interface too: a resting pointer opens its hint, and a drag passing
-        // over it does not draw under it.
-        let over_card = self.update_card_hover(key, x, y);
+        // The selection card is interface too: a resting pointer opens its hint. But a gesture that
+        // already owns the pointer keeps it: the card sits in the middle of the canvas, and a drag
+        // that crossed it would stop following the pointer and jump when it left.
+        let over_card = self.update_card_hover(key, x, y) && !self.dragging();
         if over_toolbar || over_card {
             if let Some(out) = self.outputs.get_mut(key)
                 && out.overlay.eraser.take().is_some()
@@ -1548,16 +1542,34 @@ impl App {
     fn card_hit(&self, key: &u32, x: f32, y: f32) -> Option<CardControl> {
         let size = self.output_size(*key)?;
         self.outputs.get(key)?.overlay.toolbar.as_ref()?.card?;
-        [
-            (CardControl::Edit, action_card_edit_bounds(size)),
-            (CardControl::Duplicate, action_card_duplicate_bounds(size)),
-            (CardControl::Space, action_card_space_bounds(size)),
-            (CardControl::Move, action_card_move_bounds(size)),
-            (CardControl::Ai, action_card_ai_bounds(size)),
-        ]
-        .into_iter()
-        .find(|(_, rect)| rect.contains(x, y))
-        .map(|(control, _)| control)
+        card_control_at(size, x, y)
+    }
+
+    /// Run one of the card's controls for the output the press landed on.
+    fn apply_card(&mut self, key: u32, control: CardControl) {
+        match control {
+            CardControl::Edit => self.toggle_linear_edit(key),
+            CardControl::Duplicate => self.duplicate_on(key),
+            CardControl::Space => {
+                self.space_selection(Some(key));
+            }
+            CardControl::Move => self.open_target(Some(key), Target::Move),
+            CardControl::Ai => {
+                self.open_ai_selection(Some(key));
+            }
+        }
+    }
+
+    /// Whether a gesture already owns the pointer: a selection drag, a linear drag, or a stroke or
+    /// shape being drawn out. Those continue across interface that sits inside the canvas.
+    fn dragging(&self) -> bool {
+        self.gesture.is_some()
+            || self.linear_drag.is_some()
+            || self.outputs.values().any(|out| {
+                out.overlay.stroke.is_some()
+                    || out.overlay.shape.is_some()
+                    || out.overlay.note.is_some()
+            })
     }
 
     /// Track the card's control under the pointer. Resting on one opens its hint, which is the card

@@ -4313,11 +4313,16 @@ impl Renderer {
     /// card while the pointer rests there, and what damage has to repaint when it folds.
     pub fn card_hint_bounds(&mut self, size: (f32, f32), control: CardControl) -> Rect {
         let layout = action_card_layout(size);
+        // At the spring's peak, not at rest: the box a frame has to repaint is the widest the pill
+        // is ever drawn.
         card_face(
             layout,
             |control| self.text_width(control.hint(), TOOLBAR_TEXT_SIZE),
             1.0,
-            Some(CardHint { control, grow: 1.0 }),
+            Some(CardHint {
+                control,
+                grow: CARD_GROW_LIMIT,
+            }),
         )
         .hint
         .unwrap_or(layout.card)
@@ -6605,6 +6610,8 @@ const ACTION_AI_W: f32 = 46.0;
 /// How wide the card's plates are when it has just appeared: a sliver at the bottom centre rather
 /// than nothing, so the first frame of the opening already says where the bar will be.
 const CARD_GROW_FLOOR: f32 = 0.22;
+/// How far past its settled size a pop-out is drawn at the peak of its spring, the rail's own 1.1.
+const CARD_GROW_LIMIT: f32 = 1.1;
 /// The pill a control's hint is written in, above the card: its height, the gap under it, and the
 /// padding each side of the word.
 const CARD_HINT_H: f32 = 24.0;
@@ -6655,7 +6662,9 @@ fn card_face(
     grow: f32,
     hint: Option<CardHint>,
 ) -> CardFace {
-    let factor = CARD_GROW_FLOOR + (1.0 - CARD_GROW_FLOOR) * grow.clamp(0.0, 1.0);
+    // The rail clamps its pop-outs to 1.1, so a spring's overshoot is drawn and then settles; the card
+    // overshoots by the same amount, or it would stop dead while every block beside it breathes.
+    let factor = CARD_GROW_FLOOR + (1.0 - CARD_GROW_FLOOR) * grow.clamp(0.0, CARD_GROW_LIMIT);
     let centre = layout.card.x + layout.card.w / 2.0;
     let hint = hint.map(|hint| {
         let at = card_control_rect(layout, hint.control);
@@ -6669,7 +6678,7 @@ fn card_face(
             h: CARD_HINT_H,
         };
         Rect {
-            w: full.w * hint.grow.clamp(0.0, 1.0),
+            w: full.w * hint.grow.clamp(0.0, CARD_GROW_LIMIT),
             ..full
         }
     });
@@ -6754,9 +6763,27 @@ fn action_card_layout(size: (f32, f32)) -> ActionCardLayout {
     }
 }
 
-/// The card behind `edit` and `move to board`. Logical pixels, like the rail.
+/// The card behind `edit` and `move to board`. Logical pixels, like the rail. This is where the card
+/// rests; a frame of its opening is wider, which is what [`card_damage_bounds`] is for.
 pub fn action_card_bounds(size: (f32, f32)) -> Rect {
     action_card_layout(size).card
+}
+
+/// Everywhere the card can be drawn, hint included: the resting plate grown to the peak of its spring,
+/// plus the widest the hint pill gets. This is the box a frame has to repaint to erase a card that is
+/// folding away.
+pub fn card_damage_bounds(size: (f32, f32), hint: Option<Rect>) -> Rect {
+    let card = action_card_bounds(size);
+    let over = card.w * (CARD_GROW_LIMIT - 1.0) / 2.0;
+    let plate = Rect {
+        x: card.x - over,
+        w: card.w + 2.0 * over,
+        ..card
+    };
+    match hint {
+        Some(hint) => plate.union(hint).grown(2.0),
+        None => plate.grown(2.0),
+    }
 }
 
 /// The `edit` control of the selection action card, in logical pixels.
@@ -6784,6 +6811,16 @@ pub fn action_card_move_bounds(size: (f32, f32)) -> Rect {
 /// selection holds.
 pub fn action_card_ai_bounds(size: (f32, f32)) -> Rect {
     action_card_layout(size).ai
+}
+
+/// The card's control under a point, in logical pixels, or `None` in a gap between controls. The
+/// one list drawing, hit testing and the hint all walk, so a control cannot exist in one and not
+/// in the others.
+pub fn card_control_at(size: (f32, f32), x: f32, y: f32) -> Option<CardControl> {
+    card_controls(action_card_layout(size))
+        .into_iter()
+        .find(|(_, rect)| rect.contains(x, y))
+        .map(|(control, _)| control)
 }
 
 /// Where the caret and the preedit sit in a shaped line, in logical pixels relative to the

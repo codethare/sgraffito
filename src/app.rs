@@ -62,9 +62,8 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextIn
 
 use crate::input::{Nav, PinchData};
 use crate::render::{
-    DamageRegion, FrameCache, Markup, Renderer, Screen, action_card_bounds, buffer_format,
-    cards_bounds, color_strip_bounds, snap_hint_bounds, toolbar_bounds, transient_bounds,
-    transient_damage,
+    DamageRegion, FrameCache, Markup, Renderer, Screen, buffer_format, cards_bounds,
+    color_strip_bounds, snap_hint_bounds, toolbar_bounds, transient_bounds, transient_damage,
 };
 use crate::store::{self, Store};
 
@@ -3692,10 +3691,11 @@ impl App {
                 out.card_fold = None;
             } else if out.card_since.take().is_some() {
                 out.card_fold = Some(now);
-                // The card is going: a hint inside it has nothing left to point at, and the whole
-                // card is folding back rather than the pill alone.
-                out.card_hover = None;
-                out.card_hint_fold = None;
+                // The card is going, and a hint open on it goes with it: the pill keeps the control it
+                // was naming and folds on the same clock as the card, rather than vanishing under it.
+                if let Some((control, _)) = out.card_hover.take() {
+                    out.card_hint_fold = Some((control, now));
+                }
             } else if out.card_fold.is_some_and(|since| !fold_moving(since, now)) {
                 // Landed: forgotten, so the next selection opens a card rather than resuming a fold.
                 out.card_fold = None;
@@ -3725,15 +3725,10 @@ impl App {
             .toolbar
             .as_ref()
             .and_then(|toolbar| toolbar.card)?;
-        let mut box_ = action_card_bounds((w, h)).grown(2.0);
-        if let Some(hint) = card.hint {
-            box_ = box_.union(
-                self.renderer
-                    .card_hint_bounds((w, h), hint.control)
-                    .grown(2.0),
-            );
-        }
-        Some(box_)
+        let hint = card
+            .hint
+            .map(|hint| self.renderer.card_hint_bounds((w, h), hint.control));
+        Some(crate::render::card_damage_bounds((w, h), hint))
     }
 
     /// The card one output draws this frame, or `None` when it holds nothing and its last card has
@@ -3810,10 +3805,10 @@ impl App {
                 .is_some_and(|started| now.saturating_duration_since(started) < TOOLBAR_ANIM)
             || zoom_in_flight(self.outputs.values().map(|out| out.zoom))
             || self.outputs.values().any(|out| {
-                let settled = |started: Instant| now.saturating_duration_since(started) < TOOLBAR_ANIM;
-                out.card_since.is_some_and(settled)
+                let growing = |started: Instant| now.saturating_duration_since(started) < TOOLBAR_ANIM;
+                out.card_since.is_some_and(growing)
                     || out.card_fold.is_some_and(|since| fold_moving(since, now))
-                    || out.card_hover.is_some_and(|(_, since)| settled(since))
+                    || out.card_hover.is_some_and(|(_, since)| growing(since))
                     || out
                         .card_hint_fold
                         .is_some_and(|(_, since)| fold_moving(since, now))
@@ -6432,7 +6427,8 @@ impl App {
         self.settle_folds(now);
         // A selection that appeared or went since the last frame starts or ends its card's clock.
         self.tick_cards(now);
-        // The rail is the only thing that animates, and a frame of it is a localized repaint.
+        // The rail and the selection card are the things that animate, and a frame of either is a
+        // localized repaint.
         if self.animating() {
             self.refresh_toolbar_hover();
         }
