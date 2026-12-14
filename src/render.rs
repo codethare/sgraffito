@@ -1526,12 +1526,15 @@ impl ImageCache {
 /// paper, not a fixed screen texture.
 fn paint_backdrop(pixmap: &mut PixmapMut, mode: Backdrop, scale: f32, view: View) {
     pixmap.fill(SkColor::TRANSPARENT);
+    // A pattern is drawn on the scrim the dim mode is: mid-grey marks on a photograph are neither light
+    // nor dark, and they stopped reading over a busy wallpaper. Only the transparent mode leaves the
+    // wallpaper bare.
+    if mode != Backdrop::Transparent {
+        let c = parse_hex(SCRIM_FILL);
+        pixmap.fill(SkColor::from_rgba8(c[0], c[1], c[2], c[3]));
+    }
     match mode {
-        Backdrop::Transparent => {}
-        Backdrop::Black => {
-            let c = parse_hex(SCRIM_FILL);
-            pixmap.fill(SkColor::from_rgba8(c[0], c[1], c[2], c[3]));
-        }
+        Backdrop::Transparent | Backdrop::Black => {}
         Backdrop::Grid => {
             let c = parse_hex(BACKDROP_GRID_COLOR);
             let color = Color::rgba(c[0], c[1], c[2], c[3]);
@@ -9009,23 +9012,25 @@ mod tests {
 
         assert_eq!(alpha(&paint(Backdrop::Transparent, origin), 24, 24), 0);
         assert_eq!(alpha(&paint(Backdrop::Black, origin), 24, 24), 230);
+        // The paper under a pattern is the dim scrim: a mark lifts it, and the space between marks is
+        // the same 90% black `dim` paints.
         assert!(
-            alpha(&paint(Backdrop::Grid, origin), 24, 50) > 0,
+            alpha(&paint(Backdrop::Grid, origin), 24, 50) > 230,
             "no grid line"
         );
         assert_eq!(
             alpha(&paint(Backdrop::Grid, origin), 40, 50),
-            0,
-            "grid line too wide"
+            230,
+            "the paper between the lines is not the scrim"
         );
         assert!(
-            alpha(&paint(Backdrop::Dots, origin), 12, 12) > 0,
+            alpha(&paint(Backdrop::Dots, origin), 12, 12) > 230,
             "no dot at the first cell"
         );
         assert_eq!(
             alpha(&paint(Backdrop::Dots, origin), 24, 24),
-            0,
-            "a dot painted on the cell corner"
+            230,
+            "the paper at a cell corner is not the scrim"
         );
 
         // The pattern is canvas paper: a pan moves it and a zoom changes the cell.
@@ -9051,7 +9056,7 @@ mod tests {
         );
         assert_eq!(
             alpha(&paint(Backdrop::Grid, zoomed), 24, 50),
-            0,
+            230,
             "the grid cell did not double with the zoom"
         );
 

@@ -219,7 +219,7 @@ The card under a selection carries, beside `edit`, `duplicate` and `move to boar
 - `more tools` (`M`) opens on a click and then stays open like the boards list: `Esc`, a press outside it, or a pick dismisses it. The pointer leaving it no longer closes it.
 - `edges` in the drawer switches new lines and arrows between sharp and rounded corners, and applies the chosen style to any selected lines or arrows as one undoable change. The row stays open after a click, like the backdrop switch.
 - `backdrop` (`Shift`+`B`) cycles transparent → grid → dots → dim → transparent. Its four mode buttons sit in one horizontal row to the right of the row, joined by a hairline at their middle; each button picks that mode and leaves the drawer open.
-- The grid uses a 24-point cell with a one-point line; the dot matrix uses the same 24-point spacing with two-point dots. Both pan and zoom with the drawing and are painted mid-grey at partial opacity, so they read over light and dark wallpapers without dimming it. `dim` is the previous black 90% scrim.
+- The grid uses a 24-point cell with a one-point line; the dot matrix uses the same 24-point spacing with two-point dots. Both pan and zoom with the drawing, and both are painted mid-grey over the same black 90% scrim `dim` is: a mid-grey mark alone is neither light nor dark, and it stopped reading over a busy wallpaper. So every mode but `transparent` dims the wallpaper — the patterns at least leave it visible under the marks.
 
 ## Logs
 

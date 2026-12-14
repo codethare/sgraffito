@@ -264,16 +264,17 @@ pub enum ToolbarAction {
 }
 
 /// What edit mode paints behind the document. Locked mode always paints nothing, because that
-/// surface sits below ordinary windows and a backdrop there would hide the wallpaper.
+/// surface sits below ordinary windows and a backdrop there would hide the wallpaper. Every mode but
+/// `Transparent` lays a 90% black scrim first, so the wallpaper is dimmed under the marks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Backdrop {
     /// Nothing: the wallpaper shows through.
     Transparent,
-    /// A 24-point square grid over the wallpaper.
+    /// A 24-point square grid over the scrim.
     Grid,
-    /// A 24-point dot matrix over the wallpaper.
+    /// A 24-point dot matrix over the scrim.
     Dots,
-    /// Black at 90% opacity, which dims whatever is behind it.
+    /// The scrim alone, which dims whatever is behind it.
     #[default]
     Black,
 }
