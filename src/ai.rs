@@ -59,8 +59,12 @@ sentences of prose, then exactly one fenced `mermaid` block, and nothing after i
 
 The block must be a `mindmap` or a tree-shaped `flowchart` (one start, no node with two parents). Every
 node's text begins with `#<id> `, where the id is one of the elements listed below, followed by the label
-you want that element to show. Leave the label empty for an element that has none: a rearrangement cannot
-add a label. Use each id at most once, never invent an id, and never add or remove a node.
+you want that element to show. Leave the label empty for an element that has none. Use each id at most
+once and never invent an id.
+
+You may add an element: write the node with no marker — just its label — and it becomes a new element
+hanging from the node above it. A markerless node whose label repeats exactly one listed element renames
+that element instead. You cannot delete: an element you leave out keeps its place.
 
 Do not give coordinates. The arrangement is computed from what you write. A mind map may name its
 arrangement on a comment line after the first word, as usual:
@@ -3311,6 +3315,80 @@ fn push_node(board: &mut Board, node: &Placed, color: &str, measure: &mut TextMe
         link: None,
         container: Some(node.id),
     });
+}
+
+/// A node a patch adds, wearing the tiers a drawn diagram uses: a shape, and the label bound to it.
+///
+/// `origin` and `size` are the box the patch's own layout gave the node, so an addition is placed by the same
+/// arrangement as the elements it joins. The shape carries no id: the board mints one at commit, which is
+/// what keeps a preview and a commit naming the same element.
+pub fn added_node(
+    depth: usize,
+    origin: [f32; 2],
+    size: [f32; 2],
+    label: &str,
+    color: &str,
+    measure: &mut TextMeasure<'_>,
+) -> (Shape, TextItem) {
+    let tier = tier(depth);
+    let shape = Shape {
+        file: None,
+        kind: ShapeKind::Rect,
+        color: color.to_string(),
+        width: tier.stroke,
+        from: origin,
+        to: [origin[0] + size[0], origin[1] + size[1]],
+        rotate: 0.0,
+        id: 0,
+        points: Vec::new(),
+        roundness: Some(tier.roundness),
+        attach: [None, None],
+        fill: (tier.fill_alpha > 0).then(|| at_alpha(color, tier.fill_alpha)),
+        exact: true,
+    };
+    let centre = [origin[0] + size[0] / 2.0, origin[1] + size[1] / 2.0];
+    let wrap = (size[0] - 2.0 * NODE_PADDING).max(1.0);
+    let (width, height) = measure(label, tier.text, Some(wrap));
+    let text = TextItem {
+        x: centre[0] - width / 2.0,
+        y: centre[1] - height / 2.0,
+        color: color.to_string(),
+        size: tier.text,
+        text: label.to_string(),
+        link: None,
+        container: Some(0),
+    };
+    (shape, text)
+}
+
+/// The line that hangs an added node from its parent. Both ends name a shape, so `sync_connectors` is what
+/// gives it its geometry; the id is left at zero for the reason [`added_node`] gives.
+pub fn added_edge(parent: u64, child: u64, from: [f32; 2], to: [f32; 2], color: &str) -> Shape {
+    let leave = unit(sub(to, from));
+    Shape {
+        file: None,
+        kind: ShapeKind::Line,
+        color: color.to_string(),
+        width: EDGE_STROKE,
+        from,
+        to,
+        rotate: 0.0,
+        id: 0,
+        points: Vec::new(),
+        roundness: Some(EDGE_ROUNDNESS),
+        attach: [
+            Some(Attachment {
+                shape: parent,
+                at: leave,
+            }),
+            Some(Attachment {
+                shape: child,
+                at: [-leave[0], -leave[1]],
+            }),
+        ],
+        fill: None,
+        exact: false,
+    }
 }
 
 /// 表格: a level with more siblings than one column holds, drawn as a table. The root sits over the grid,

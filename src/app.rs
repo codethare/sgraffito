@@ -3092,7 +3092,7 @@ impl App {
         );
         match plan {
             Ok(patch) => {
-                let (preview, skip) = board.patched_preview(&patch.moves, &patch.labels);
+                let (preview, skip) = crate::patch::preview(board, &patch);
                 let session = self.ai.session_mut();
                 session.patch = Some(patch);
                 session.preview = Some(preview);
@@ -3155,7 +3155,7 @@ impl App {
         );
         match plan {
             Ok(patch) => {
-                let (preview, skip) = board.patched_preview(&patch.moves, &patch.labels);
+                let (preview, skip) = crate::patch::preview(board, &patch);
                 let session = self.ai.session_mut();
                 session.patch = Some(patch);
                 session.preview = Some(preview);
@@ -3196,7 +3196,8 @@ impl App {
             self.refresh_ai();
             return;
         };
-        let mut box_: Option<Rect> = board.apply_patch(&patch.moves, &patch.labels);
+        let (landed, added) = crate::patch::land(board, &patch);
+        let mut box_: Option<Rect> = landed;
         // A rewritten label is re-centred on its container with the renderer's own measurement, so the
         // committed text sits where the preview drew it.
         let mut touched: Vec<u64> = patch.labels.iter().map(|(id, _)| *id).collect();
@@ -3226,12 +3227,20 @@ impl App {
         if let Some(synced) = board.sync_connectors() {
             box_ = Some(box_.map_or(synced, |boxed| boxed.union(synced)));
         }
-        let selected: Vec<ItemId> = patch
+        // What moved and what was added are the answer: the next action acts on the elements the reply
+        // touched, which is what a selection after a patch has always meant.
+        let mut selected: Vec<ItemId> = patch
             .moves
             .iter()
             .filter_map(|(id, _)| board.shape_index_by_id(*id))
             .map(ItemId::Shape)
             .collect();
+        selected.extend(
+            added
+                .iter()
+                .filter_map(|id| board.shape_index_by_id(*id))
+                .map(ItemId::Shape),
+        );
         let shown: Vec<u32> = self
             .outputs
             .iter()

@@ -1395,42 +1395,6 @@ impl Board {
         damage
     }
 
-    /// The elements a patch would change, as a board of their moved copies. The originals stay committed
-    /// and are left out of the raster while the preview is up, so the overlay paints these instead.
-    pub fn patched_preview(
-        &self,
-        moves: &[(u64, [f32; 2])],
-        labels: &[(u64, String)],
-    ) -> (Board, Vec<ItemId>) {
-        let mut copy = self.clone();
-        copy.apply_patch(moves, labels);
-        let mut out = Board::default();
-        let mut skip = Vec::new();
-        for (index, shape) in copy.shapes.iter().enumerate() {
-            match self.shapes.get(index) {
-                Some(was)
-                    if was.from == shape.from
-                        && was.to == shape.to
-                        && was.points == shape.points
-                        && was.rotate == shape.rotate => {}
-                _ => {
-                    out.shapes.push(shape.clone());
-                    skip.push(ItemId::Shape(index));
-                }
-            }
-        }
-        for (index, text) in copy.texts.iter().enumerate() {
-            match self.texts.get(index) {
-                Some(was) if was.text == text.text && was.x == text.x && was.y == text.y => {}
-                _ => {
-                    out.texts.push(text.clone());
-                    skip.push(ItemId::Text(index));
-                }
-            }
-        }
-        (out, skip)
-    }
-
     /// The live copies of every attached connector for a drag of `items` by `transform`. The
     /// raster keeps the committed connectors, so the overlay paints these in their place; the free
     /// endpoints still take the same transform as the selected elements.

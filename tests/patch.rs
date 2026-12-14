@@ -1,8 +1,8 @@
-//! A patch: the element manifest a selection request carries, the arrangement it plans, and the change
-//! it makes on the board — moves and label rewrites, with the lines bound to them following.
+//! A patch: the element manifest a selection request carries, the arrangement it plans, and the change it
+//! makes on the board — moves, label rewrites and added elements, with the lines bound to them following.
 
 use sgraffito::canvas::{Attachment, Board, ItemId, Rect, Shape, ShapeKind, TextItem, item_bounds};
-use sgraffito::patch::Manifest;
+use sgraffito::patch::{Manifest, Patch};
 
 fn shape(id: u64, kind: ShapeKind, from: [f32; 2], to: [f32; 2]) -> Shape {
     Shape {
@@ -110,7 +110,12 @@ fn a_patch_preview_holds_only_what_changed() {
     board.texts.push(label(1, "Old", 10.0, 10.0));
     board.texts.push(label(2, "Other", 210.0, 10.0));
 
-    let (preview, skip) = board.patched_preview(&[(1, [40.0, 0.0])], &[(1, "New".to_string())]);
+    let patch = Patch {
+        moves: vec![(1, [40.0, 0.0])],
+        labels: vec![(1, "New".to_string())],
+        ..Default::default()
+    };
+    let (preview, skip) = sgraffito::patch::preview(&board, &patch);
     // The moved shape and its label stand in for the committed ones; the other shape and its label are
     // not in the preview, because drawing them again would double their pixels. The skip list names
     // exactly the committed elements the preview replaces, so nothing is left painted underneath and
@@ -252,7 +257,7 @@ fn a_rearrangement_leaves_no_crossing_and_no_runaway_gap() {
     let mut measure = |_: &str, _: f32, _: Option<f32>| (100.0f32, 60.0f32);
     let patch = sgraffito::patch::plan(&parsed.tree, &manifest, &board, frame, None, &mut measure)
         .expect("no plan");
-    let (after, _skip) = board.patched_preview(&patch.moves, &patch.labels);
+    let (after, _skip) = sgraffito::patch::preview(&board, &patch);
     assert_eq!(sgraffito::ai::crossings_of(&after), 0, "the lines weave");
     let boxes: Vec<Rect> = (0..10)
         .filter_map(|i| item_bounds(&after, ItemId::Shape(i)))
@@ -374,9 +379,55 @@ fn a_patch_lands_inside_the_frame_when_a_reading_fits() {
         patch.bounds.x,
         patch.bounds.y
     );
-    let (after, _skip) = board.patched_preview(&patch.moves, &patch.labels);
+    let (after, _skip) = sgraffito::patch::preview(&board, &patch);
     for i in 0..4 {
         let box_ = item_bounds(&after, ItemId::Shape(i)).expect("a box");
         assert!(inside(box_), "shape {i} left the frame: {box_:?}");
     }
+}
+
+/// A reply that adds a node: the document gains that element's shape, its bound label and the line to its
+/// parent, all with ids the board minted — the reply's own numbering never reaches the document.
+#[test]
+fn a_reply_that_adds_a_node_lands_it_on_the_board() {
+    let mut board = board(vec![shape(1, ShapeKind::Rect, [0.0, 0.0], [80.0, 60.0])]);
+    board.texts.push(label(1, "Root", 0.0, 0.0));
+    let manifest = Manifest::of(&board, &[ItemId::Shape(0)]);
+    let reply = "mindmap\n  #1 Root\n    Cog\n";
+    let parsed = sgraffito::ai::parse_diagram(reply).expect("parses");
+    let frame = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 400.0,
+        h: 300.0,
+    };
+    let mut measure = |_: &str, _: f32, _: Option<f32>| (60.0f32, 30.0f32);
+    let patch = sgraffito::patch::plan(&parsed.tree, &manifest, &board, frame, None, &mut measure)
+        .expect("no plan");
+    assert_eq!(patch.adds.len(), 1, "the bare node is a new element");
+    let before = board.shapes.len();
+    let (_damage, added) = sgraffito::patch::land(&mut board, &patch);
+    assert_eq!(added.len(), 1);
+    assert_eq!(
+        board.shapes.len(),
+        before + 2,
+        "the element and the line that hangs it from its parent"
+    );
+    let id = added[0];
+    assert_ne!(id, 1, "the added element is given an id of its own");
+    let text = board
+        .bound_text(id)
+        .expect("the new element carries its label");
+    assert_eq!(text.text, "Cog");
+    let edge = board
+        .shapes
+        .iter()
+        .find(|shape| shape.kind == ShapeKind::Line)
+        .expect("the line to the parent");
+    assert_eq!(
+        edge.attach[0].map(|attachment| attachment.shape),
+        Some(1),
+        "the line leaves the element the new one hangs from"
+    );
+    assert_eq!(edge.attach[1].map(|attachment| attachment.shape), Some(id));
 }

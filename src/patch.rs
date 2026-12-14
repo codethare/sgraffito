@@ -4,12 +4,13 @@
 //! shapes the selection holds, each with its stable id, its kind and its label. A reply writes a node as
 //! `#<id> <label>`, which keeps the id inside the mermaid text and needs no extension to the grammar.
 //!
-//! What a reply may do is deliberately narrow: it moves the named elements into an arrangement and may
-//! rewrite the label of a named element. It cannot create or delete one, so ids, bound labels and line
-//! endpoints stay where the rest of the program expects them.
+//! What a reply may do is narrow and explicit: it moves the named elements into an arrangement, may rewrite a
+//! named element's label, and may add an element. It cannot delete one, so ids, bound labels and line endpoints
+//! stay where the rest of the program expects them; an addition is the only thing that gets an id, and it gets
+//! a fresh one from the board (ADR 0009).
 
 use crate::ai::{self, MindNode, TextMeasure};
-use crate::canvas::{Board, ItemId, Rect, SPACE_GAP};
+use crate::canvas::{Board, ItemId, Rect, SPACE_GAP, Shape, TextItem};
 
 /// How much of the manifest travels into the request. A selection can be a whole diagram; past this the
 /// list is cut and the prompt says so, so a reply that leaves an element out is read as leaving it alone.
@@ -152,8 +153,24 @@ fn clip(text: &str, chars: usize) -> String {
 pub struct Patch {
     pub moves: Vec<(u64, [f32; 2])>,
     pub labels: Vec<(u64, String)>,
+    /// The elements the reply adds, already sized, in the order they were written; a child may follow its
+    /// parent, which is what lets an addition hang from another addition.
+    pub adds: Vec<Added>,
     /// Where the result stands, so a caller can tell how far the answer reached.
     pub bounds: Rect,
+}
+
+/// One element a reply adds: the shape and label the layout placed, and the line that hangs it from its
+/// parent.
+///
+/// The shape carries no id — the board mints one when the patch is applied, so a preview and a commit name
+/// the same element — and `id` is the reply's own number for it, which its children and its line still use.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Added {
+    pub id: u64,
+    pub shape: Shape,
+    pub text: TextItem,
+    pub edge: Option<Shape>,
 }
 
 impl Patch {
@@ -162,6 +179,7 @@ impl Patch {
             .iter()
             .all(|(_, d)| d[0].abs() < 0.01 && d[1].abs() < 0.01)
             && self.labels.is_empty()
+            && self.adds.is_empty()
     }
 }
 
@@ -178,49 +196,39 @@ pub fn plan(
     preference: Option<ai::MapKind>,
     measure: &mut TextMeasure<'_>,
 ) -> Result<Patch, String> {
-    let named = named_nodes(tree)?;
-    // Every node must name an element the manifest carried, at most once.
-    let mut seen: Vec<u64> = Vec::new();
-    for (id, _) in &named {
-        if !manifest.holds(*id) {
-            return Err(format!(
-                "the reply named element {id}, which the selection does not hold"
-            ));
-        }
-        if seen.contains(id) {
-            return Err(format!("the reply named element {id} twice"));
-        }
-        seen.push(*id);
-    }
+    let (layout_tree, added) = resolve(tree, manifest, board.next_shape_id())?;
+    let new_ids: Vec<u64> = added.iter().map(|node| node.id).collect();
+    let named = named_nodes(&layout_tree)?;
     if named.is_empty() {
         return Err("the reply named no element".to_string());
     }
     // Labels: a rewrite lands only where a label already exists, because creating one is an addition and a
-    // patch adds nothing. A node's text for an unlabelled element is the model describing it, not a request
-    // to write on it.
+    // patch rewrites what is already written. A node's text for an unlabelled element is the model
+    // describing it, not a request to write on it.
     let mut labels = Vec::new();
     for (id, text) in &named {
-        if text.is_empty() || manifest.label_of(*id) == Some(text.as_str()) {
+        if new_ids.contains(id) || text.is_empty() || manifest.label_of(*id) == Some(text.as_str())
+        {
             continue;
         }
         if board.bound_text(*id).is_some() {
             labels.push((*id, text.clone()));
         }
     }
-    // The layout tree keeps the marker in the node text, so a laid-out node can be mapped back to its
-    // element even when two elements share a label.
-    let layout_tree = marked_tree(tree, manifest);
     let sizes = &board;
     // The layout spaces the elements themselves, so a big rectangle reserves the room it needs rather
     // than the room its label measured.
     let mut measured = |text: &str, size: f32, wrap: Option<f32>| {
-        if let Some((id, _)) = marked_id(text)
-            && let Some(index) = sizes.shape_index_by_id(id)
+        let Some((id, label)) = marked_id(text) else {
+            return measure(text, size, wrap);
+        };
+        if let Some(index) = sizes.shape_index_by_id(id)
             && let Some(box_) = crate::canvas::item_bounds(sizes, ItemId::Shape(index))
         {
             return (box_.w, box_.h);
         }
-        measure(text, size, wrap)
+        // A new element has no box to reserve yet, and the marker is not part of what the reader sees.
+        measure(label, size, wrap)
     };
     // The rules name the reading; a patch also has to fit a frame that already exists, so the two trees are
     // always on the list of drawings to cost — a ring is the only reading of a shallow map, and a ring does
@@ -254,10 +262,6 @@ pub fn plan(
             let Some((id, _)) = marked_id(&text.text) else {
                 continue;
             };
-            let Some(index) = board.shape_index_by_id(id) else {
-                complete = false;
-                break;
-            };
             let Some(laid_box) = text
                 .container
                 .and_then(|shape_id| laid.shape_index_by_id(shape_id))
@@ -266,14 +270,21 @@ pub fn plan(
                 complete = false;
                 break;
             };
-            let Some(current) = crate::canvas::item_bounds(board, ItemId::Shape(index)) else {
-                complete = false;
-                break;
-            };
             // The layout adds a node's padding around the measured size, so its box is wider than the
             // element. The element keeps its own size and only its centre travels.
             let centre = [laid_box.x + laid_box.w / 2.0, laid_box.y + laid_box.h / 2.0];
-            placed_real.push((id, current, centre));
+            let current = board
+                .shape_index_by_id(id)
+                .and_then(|index| crate::canvas::item_bounds(board, ItemId::Shape(index)));
+            match current {
+                Some(current) => placed_real.push((id, current, centre)),
+                // An element the reply adds has no size of its own: the layout's box is what it will be.
+                None if new_ids.contains(&id) => placed_real.push((id, laid_box, centre)),
+                None => {
+                    complete = false;
+                    break;
+                }
+            }
         }
         if !complete || placed_real.len() != named.len() {
             continue;
@@ -287,13 +298,15 @@ pub fn plan(
         moves.clear();
         let mut bounds: Option<Rect> = None;
         for (id, current, centre) in &placed_real {
-            moves.push((
-                *id,
-                [
-                    centre[0] - (current.x + current.w / 2.0),
-                    centre[1] - (current.y + current.h / 2.0),
-                ],
-            ));
+            if !new_ids.contains(id) {
+                moves.push((
+                    *id,
+                    [
+                        centre[0] - (current.x + current.w / 2.0),
+                        centre[1] - (current.y + current.h / 2.0),
+                    ],
+                ));
+            }
             let target = Rect {
                 x: centre[0] - current.w / 2.0,
                 y: centre[1] - current.h / 2.0,
@@ -333,6 +346,46 @@ pub fn plan(
         // weave the bound lines; then the narrowest. The piercing count is taken on the board as it would be
         // committed — the moves applied and the connectors re-synced — because a line's ink, not its pair of
         // centres, is what a reader sees cut through a box. The crossings stay at the placed centres.
+        let mut adding = Vec::with_capacity(added.len());
+        let centre_of = |id: u64| {
+            placed_real
+                .iter()
+                .find(|(each, _, _)| *each == id)
+                .map(|(_, _, centre)| *centre)
+        };
+        for node in &added {
+            let Some((_, boxed, centre)) = placed_real.iter().find(|(id, _, _)| *id == node.id)
+            else {
+                continue;
+            };
+            // No colour is invented: an addition wears the pen of the element it hangs from, and of the
+            // reply's first element when it hangs from nothing.
+            let pen = node
+                .parent
+                .and_then(|id| board.shape_index_by_id(id))
+                .or_else(|| board.shape_index_by_id(named[0].0))
+                .map(|index| board.shapes[index].color.clone())
+                .unwrap_or_else(|| "#e01b24".to_string());
+            let origin = [centre[0] - boxed.w / 2.0, centre[1] - boxed.h / 2.0];
+            let (shape, text) = crate::ai::added_node(
+                node.depth,
+                origin,
+                [boxed.w, boxed.h],
+                &node.label,
+                &pen,
+                &mut measured,
+            );
+            let edge = node.parent.and_then(|parent| {
+                let (from, to) = (centre_of(parent)?, centre_of(node.id)?);
+                Some(crate::ai::added_edge(parent, node.id, from, to, &pen))
+            });
+            adding.push(Added {
+                id: node.id,
+                shape,
+                text,
+                edge,
+            });
+        }
         let mut candidate = board.clone();
         candidate.apply_patch(&moves, &[]);
         candidate.sync_connectors();
@@ -341,6 +394,7 @@ pub fn plan(
         let patch = Patch {
             moves,
             labels: labels.clone(),
+            adds: adding,
             bounds,
         };
         if best
@@ -361,6 +415,80 @@ pub fn plan(
     }
     best.map(|(_, _, _, _, patch)| patch)
         .ok_or_else(|| "the reply's arrangement could not be placed".to_string())
+}
+
+/// Put `patch` on `board`: move, relabel, and add, as the one step the app commits.
+///
+/// An addition takes a fresh id from the board, so the reply's numbering never reaches the document, and the
+/// line that hangs it from a parent is re-pointed with it. A parent that is itself an addition was numbered
+/// before its children, so its real id is known by the time its children are placed.
+pub fn land(board: &mut Board, patch: &Patch) -> (Option<Rect>, Vec<u64>) {
+    let mut damage = board.apply_patch(&patch.moves, &patch.labels);
+    let mut remap: Vec<(u64, u64)> = Vec::with_capacity(patch.adds.len());
+    let mut ids = Vec::with_capacity(patch.adds.len());
+    for add in &patch.adds {
+        let id = board.next_shape_id();
+        let mut shape = add.shape.clone();
+        shape.id = id;
+        let shape_at = board.shapes.len();
+        board.shapes.push(shape);
+        let mut text = add.text.clone();
+        text.container = Some(id);
+        let text_at = board.texts.len();
+        board.texts.push(text);
+        for part in [ItemId::Shape(shape_at), ItemId::Text(text_at)] {
+            if let Some(box_) = crate::canvas::item_bounds(board, part) {
+                damage = Some(damage.map_or(box_, |held| held.union(box_)));
+            }
+        }
+        if let Some(mut edge) = add.edge.clone() {
+            for attachment in edge.attach.iter_mut().flatten() {
+                if let Some((_, real)) = remap
+                    .iter()
+                    .find(|(synthetic, _)| *synthetic == attachment.shape)
+                {
+                    attachment.shape = *real;
+                }
+            }
+            edge.id = board.next_shape_id();
+            board.shapes.push(edge);
+        }
+        remap.push((add.id, id));
+        ids.push(id);
+    }
+    (damage, ids)
+}
+
+/// `board` with `patch` already applied, and the items the commit will change, so the overlay can draw the
+/// result while the document stays untouched. The additions take the same ids the commit will give them.
+pub fn preview(board: &Board, patch: &Patch) -> (Board, Vec<ItemId>) {
+    let mut copy = board.clone();
+    land(&mut copy, patch);
+    let mut out = Board::default();
+    let mut skip = Vec::new();
+    for (index, shape) in copy.shapes.iter().enumerate() {
+        match board.shapes.get(index) {
+            Some(was)
+                if was.from == shape.from
+                    && was.to == shape.to
+                    && was.points == shape.points
+                    && was.rotate == shape.rotate => {}
+            _ => {
+                out.shapes.push(shape.clone());
+                skip.push(ItemId::Shape(index));
+            }
+        }
+    }
+    for (index, text) in copy.texts.iter().enumerate() {
+        match board.texts.get(index) {
+            Some(was) if was.text == text.text && was.x == text.x && was.y == text.y => {}
+            _ => {
+                out.texts.push(text.clone());
+                skip.push(ItemId::Text(index));
+            }
+        }
+    }
+    (out, skip)
 }
 
 /// Room left between two real boxes that the layout spaced too tightly, in logical pixels. The layout
@@ -574,28 +702,140 @@ fn named_nodes(tree: &MindNode) -> Result<Vec<(u64, String)>, String> {
     Ok(out)
 }
 
-/// The same tree with every node text rewritten to `#<id> <label>`, which is what the layout carries so a
-/// placed node can be mapped back to its element.
-fn marked_tree(tree: &MindNode, manifest: &Manifest) -> MindNode {
-    let text = match marked_id(&tree.text) {
-        Some((id, label)) => {
-            let label = if label.trim().is_empty() {
-                manifest.label_of(id).unwrap_or_default()
-            } else {
-                label.trim()
-            };
-            format!("#{id} {label}")
+/// An element a reply adds, as the walk that resolved it saw it.
+struct NewNode {
+    id: u64,
+    /// How deep the node sat in the reply's tree, which is what decides its shape tier.
+    depth: usize,
+    /// The element it hangs from: an existing id, or the id of another node in this list.
+    parent: Option<u64>,
+    label: String,
+}
+
+/// The reply's tree with every node marked `#<id> `, and the elements it adds.
+///
+/// A node without a marker is not an error (ADR 0009). It is resolved against the manifest: the one element
+/// whose label it repeats and which nothing else in the reply names is that element renamed; nothing matching
+/// makes it a new element, whose id is drawn above every real one; several matching is ambiguous enough to
+/// refuse rather than guess, because a guess is a choice the user cannot see.
+fn resolve(
+    tree: &MindNode,
+    manifest: &Manifest,
+    first_new: u64,
+) -> Result<(MindNode, Vec<NewNode>), String> {
+    // The markers the reply did write are checked first, so an invented id is reported as one rather than as
+    // a label that happens to match an element.
+    let mut claimed: Vec<u64> = Vec::new();
+    mark_check(tree, manifest, &mut claimed)?;
+    let mut next = first_new;
+    let mut added = Vec::new();
+    let tree = mark(tree, manifest, &mut claimed, &mut next, &mut added, 0, None)?;
+    Ok((tree, added))
+}
+
+/// Mermaid's own node ids: `n` and digits, which the parser keeps and a reply sometimes writes where an
+/// element handle belongs.
+fn is_mermaid_id(text: &str) -> bool {
+    let rest = text.strip_prefix('n').unwrap_or("");
+    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+}
+
+fn mark_check(node: &MindNode, manifest: &Manifest, claimed: &mut Vec<u64>) -> Result<(), String> {
+    if let Some((id, _)) = marked_id(&node.text) {
+        if !manifest.holds(id) {
+            return Err(format!(
+                "the reply named element {id}, which the selection does not hold"
+            ));
         }
-        None => tree.text.clone(),
-    };
-    MindNode {
-        text,
-        children: tree
-            .children
-            .iter()
-            .map(|child| marked_tree(child, manifest))
-            .collect(),
+        if claimed.contains(&id) {
+            return Err(format!("the reply named element {id} twice"));
+        }
+        claimed.push(id);
     }
+    for child in &node.children {
+        mark_check(child, manifest, claimed)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mark(
+    node: &MindNode,
+    manifest: &Manifest,
+    claimed: &mut Vec<u64>,
+    next: &mut u64,
+    added: &mut Vec<NewNode>,
+    depth: usize,
+    parent: Option<u64>,
+) -> Result<MindNode, String> {
+    let (text, id) = match marked_id(&node.text) {
+        Some((id, label)) => {
+            let label = label.trim();
+            let label = if label.is_empty() {
+                manifest.label_of(id).unwrap_or_default().to_string()
+            } else {
+                label.to_string()
+            };
+            (format!("#{id} {label}"), id)
+        }
+        None => {
+            let label = node.text.trim().to_string();
+            // Mermaid numbers its own nodes (`n361`). A reply that wrote those meant elements, and reading
+            // them as labels would fill the board with boxes called `n361` — the one outcome an addition is
+            // not allowed to have. Refusing keeps the worst case "nothing was added" and teaches the handle.
+            if is_mermaid_id(&label) {
+                return Err(format!(
+                    "'{label}' is Mermaid's own node id, not an element: write `#<id> ` with an id from \
+                     the list, and the label you want after it"
+                ));
+            }
+            // An element this reply already claimed is not a candidate again: a second copy of the label is
+            // a second node, which is what the model wrote.
+            let candidates: Vec<u64> = manifest
+                .entries
+                .iter()
+                .filter(|entry| entry.label == label && !claimed.contains(&entry.id))
+                .map(|entry| entry.id)
+                .collect();
+            match candidates.as_slice() {
+                [] => {
+                    let id = *next;
+                    *next += 1;
+                    added.push(NewNode {
+                        id,
+                        depth,
+                        parent,
+                        label: label.clone(),
+                    });
+                    (format!("#{id} {label}"), id)
+                }
+                [id] => (format!("#{id} {label}"), *id),
+                _ => {
+                    return Err(format!(
+                        "the reply names '{label}', which {} elements hold — name the one you mean with \
+                         `#<id> `",
+                        candidates.len()
+                    ));
+                }
+            }
+        }
+    };
+    if !claimed.contains(&id) {
+        claimed.push(id);
+    }
+    let mut children = Vec::with_capacity(node.children.len());
+    for child in &node.children {
+        children.push(mark(
+            child,
+            manifest,
+            claimed,
+            next,
+            added,
+            depth + 1,
+            Some(id),
+        )?);
+    }
+    Ok(MindNode { text, children })
 }
 
 /// `#12 Label` → `(12, "Label")`.
@@ -864,22 +1104,91 @@ mod tests {
         assert_eq!(xs, vec![50.0, 50.0, 250.0, 250.0]);
     }
 
+    /// A board where element 1 is labelled `60°` and element 2 `Wheels`.
+    fn labelled() -> Board {
+        let mut board = board();
+        for (container, text) in [(1, "60°"), (2, "Wheels")] {
+            board.texts.push(TextItem {
+                x: 0.0,
+                y: 0.0,
+                color: "#e01b24".into(),
+                size: 14.0,
+                text: text.into(),
+                link: None,
+                container: Some(container),
+            });
+        }
+        board
+    }
+
+    fn framed() -> Rect {
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 280.0,
+            h: 60.0,
+        }
+    }
+
+    /// A bare label nothing on the board repeats is a node the reply is adding (ADR 0009).
     #[test]
-    fn a_node_without_an_id_is_refused() {
-        let board = board();
-        let manifest = Manifest::of(&board, &[ItemId::Shape(0)]);
-        let tree = node("Root", vec![]);
+    fn a_bare_label_adds_an_element() {
+        let board = labelled();
+        let manifest = Manifest::of(&board, &[ItemId::Shape(0), ItemId::Shape(1)]);
+        let tree = node("#1 60°", vec![node("Cog", vec![])]);
         let mut measure = measure_of(&board);
-        let why = plan(
-            &tree,
-            &manifest,
-            &board,
-            Rect::default(),
-            None,
-            &mut measure,
-        )
-        .unwrap_err();
-        assert!(why.contains("without an element id"), "{why}");
+        let patch = plan(&tree, &manifest, &board, framed(), None, &mut measure).expect("a patch");
+        assert_eq!(patch.adds.len(), 1, "the bare node is a new element");
+        assert_eq!(patch.adds[0].text.text, "Cog");
+        assert!(
+            patch.adds[0].edge.is_some(),
+            "a new node hangs from its parent"
+        );
+        assert!(
+            patch.moves.iter().any(|(id, _)| *id == 1),
+            "the named element still moves"
+        );
+    }
+
+    /// The label exactly one element carries is that element renamed, not a second copy of it.
+    #[test]
+    fn a_bare_label_that_repeats_one_element_renames_it() {
+        let board = labelled();
+        let manifest = Manifest::of(&board, &[ItemId::Shape(0), ItemId::Shape(1)]);
+        let tree = node("60°", vec![]);
+        let mut measure = measure_of(&board);
+        let patch = plan(&tree, &manifest, &board, framed(), None, &mut measure).expect("a patch");
+        assert!(
+            patch.adds.is_empty(),
+            "a repeated label is not a new element"
+        );
+        assert!(
+            patch.moves.iter().any(|(id, _)| *id == 1),
+            "the element it names is the one placed"
+        );
+    }
+
+    /// A label several elements share would make the choice for the user, so the reply is refused.
+    #[test]
+    fn a_bare_label_several_elements_share_is_refused() {
+        let mut board = labelled();
+        board.texts[1].text = "60°".to_string();
+        let manifest = Manifest::of(&board, &[ItemId::Shape(0), ItemId::Shape(1)]);
+        let tree = node("60°", vec![]);
+        let mut measure = measure_of(&board);
+        let why = plan(&tree, &manifest, &board, framed(), None, &mut measure).unwrap_err();
+        assert!(why.contains("2 elements hold"), "{why}");
+    }
+
+    /// A label the reply already named by id belongs to that element, so the bare copy is a second node.
+    #[test]
+    fn a_bare_label_is_new_when_the_reply_named_the_element() {
+        let board = labelled();
+        let manifest = Manifest::of(&board, &[ItemId::Shape(0), ItemId::Shape(1)]);
+        let tree = node("#1 60°", vec![node("60°", vec![])]);
+        let mut measure = measure_of(&board);
+        let patch = plan(&tree, &manifest, &board, framed(), None, &mut measure).expect("a patch");
+        assert_eq!(patch.adds.len(), 1, "the element is already named by id");
     }
 
     #[test]
