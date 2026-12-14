@@ -284,6 +284,7 @@ fn rail_state() -> Toolbar {
         size: 3.0,
         hover: None,
         grow: 1.0,
+        pressed: None,
         panel_grow: 1.0,
     }
 }
