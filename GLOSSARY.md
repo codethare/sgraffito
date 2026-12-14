@@ -93,9 +93,14 @@ The list a request carries of the elements a **Selection** holds — their id, k
 _Avoid_: inventory, list, context
 
 **Patch**:
-A **Reply** aimed at existing elements: it moves them into an arrangement and rewrites their labels, and
-creates and deletes nothing.
+A **Reply** aimed at existing elements: it moves them into an arrangement, rewrites their labels and may
+add a **Bare node**, but never deletes one.
 _Avoid_: diff, edit, update
+
+**Bare node**:
+A node of a **Patch** written without `#<id>`. It is the one existing element whose label matches it, which
+makes it a rename, or a new element when nothing matches, or a refusal when several do.
+_Avoid_: unmarked node, unnamed node, new node (that is only one of its three readings)
 
 **Frame**:
 The bounding box a **Selection** occupied when a request was sent. A **Patch** starts inside it and may grow

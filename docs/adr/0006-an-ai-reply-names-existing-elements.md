@@ -1,5 +1,9 @@
 # An AI reply names existing elements, and a selection-scope answer moves them instead of redrawing
 
+> The "nothing is created" rule below is amended by
+> [ADR 0009](0009-a-patch-may-add-a-node.md): a node written without an id is resolved as a rename or a new
+> element, and deletion is still out of scope. The rest of this record stands.
+
 The AI panel has two scopes. `Board` asks for a new diagram and adds it to the board; `Selection` asked for the
 same thing, so the answer replaced the selected elements with a freshly drawn copy. The model never saw the
 board — `request_body` sends only the message history plus, in the seed, 800 characters of the selection's
