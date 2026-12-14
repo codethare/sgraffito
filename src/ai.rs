@@ -102,8 +102,11 @@ pub const PREVIEW_INTERVAL: Duration = Duration::from_millis(120);
 /// request, so naming the act is enough.
 pub const EXPAND_PROMPT: &str = "Expand the selected content into a mind map.";
 
-/// How far one wheel notch moves the transcript, in logical pixels, before a burst multiplies it.
-pub const SCROLL_PIXELS: f32 = 48.0;
+/// How far one wheel notch moves the transcript, in logical pixels, before a burst multiplies it. A
+/// transcript line is 13 pt, so a notch is a line and a half: 48 was two and a half lines before the burst
+/// and ten with it, which read as a jump rather than a scroll. A touchpad does not use this — it reports
+/// real pixels and moves the log 1:1.
+pub const SCROLL_PIXELS: f32 = 24.0;
 /// Two scroll steps this close together are one burst; a burst lives this long after its last step.
 pub const BURST_GAP: Duration = Duration::from_millis(150);
 pub const BURST_WINDOW: Duration = Duration::from_millis(400);

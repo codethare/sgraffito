@@ -180,6 +180,21 @@ pub fn axis_intent(source: Option<AxisSource>) -> AxisIntent {
     }
 }
 
+/// How far one axis event moves a scrolling list, in logical pixels.
+///
+/// A wheel reports notches — as `value120` or as a discrete count — and one notch is `step`. A device that
+/// reports only a distance has already given pixels: scaling those by `step` is what made a touchpad move
+/// the AI transcript by hundreds of pixels per event.
+pub fn scroll_distance(vertical: AxisScroll, step: f32) -> f32 {
+    if vertical.value120 != 0 {
+        vertical.value120 as f32 / 120.0 * step
+    } else if vertical.discrete != 0 {
+        vertical.discrete as f32 * step
+    } else {
+        vertical.absolute as f32
+    }
+}
+
 /// One wheel event's board-list rows, with the direction the wheel reports: one row per event is
 /// deliberate, so a high-resolution wheel cannot jump past the board the user is aiming at.
 fn board_scroll_steps(vertical: AxisScroll) -> Option<i32> {
@@ -1172,20 +1187,9 @@ impl App {
                     let max = self.ai_max_scroll(key);
                     // Notches first, then the deprecated count, then the axis distance: a mouse wheel
                     // reports notches and a touchpad reports a slide, and both have to move the log.
-                    let notches = if vertical.value120 != 0 {
-                        vertical.value120 as f32 / 120.0
-                    } else if vertical.discrete != 0 {
-                        vertical.discrete as f32
-                    } else {
-                        vertical.absolute as f32
-                    };
                     let wheel = matches!(source, Some(AxisSource::Wheel));
-                    self.ai.scroll_by(
-                        notches * crate::ai::SCROLL_PIXELS,
-                        wheel,
-                        Instant::now(),
-                        max,
-                    );
+                    let distance = scroll_distance(vertical, crate::ai::SCROLL_PIXELS);
+                    self.ai.scroll_by(distance, wheel, Instant::now(), max);
                     self.refresh_ai();
                     self.dirty = true;
                 }
@@ -2002,5 +2006,31 @@ impl Dispatch2<ZwpPointerGesturePinchV1, App> for PinchData {
             Event::End { .. } => app.pinch_end(),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A wheel reports notches and a swipe reports pixels: one notch is a step, and a distance is already
+    /// the distance it reports.
+    #[test]
+    fn a_swipe_is_pixels_and_a_notch_is_a_step() {
+        let axis = |value120, discrete, absolute| AxisScroll {
+            value120,
+            discrete,
+            absolute,
+            ..Default::default()
+        };
+        assert_eq!(scroll_distance(axis(120, 1, 15.0), 24.0), 24.0);
+        assert_eq!(scroll_distance(axis(0, -3, 0.0), 24.0), -72.0);
+        assert_eq!(
+            scroll_distance(axis(0, 0, 18.0), 24.0),
+            18.0,
+            "a swipe's own pixels are not multiplied by a notch"
+        );
+        // A high-resolution wheel's fraction of a notch is the same fraction of the step.
+        assert_eq!(scroll_distance(axis(30, 0, 0.0), 24.0), 6.0);
     }
 }
