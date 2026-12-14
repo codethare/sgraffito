@@ -318,6 +318,57 @@ fn sketch_cost(strokes: &[Stroke]) {
     );
 }
 
+/// A pan over a patterned backdrop. Every frame is a new view, so the layer misses and the pattern is
+/// painted again — the one frame a pattern costs more than the memset a dim backdrop is.
+fn backdrop_pan(name: &str, mode: Backdrop) {
+    let (width, height) = (3840u32, 2160u32);
+    let mut buffer = vec![0u8; (width * height * 4) as usize];
+    let mut renderer = Renderer::new();
+    let mut cache = FrameCache::default();
+    let annotations = Board::default();
+    let overlay = Overlay {
+        toolbar: Some(Toolbar {
+            backdrop: mode,
+            ..rail_state()
+        }),
+        ..Default::default()
+    };
+    let mut samples = Vec::with_capacity(SAMPLES);
+    for frame in 0..WARMUP + SAMPLES {
+        let view = View {
+            zoom: 1.0,
+            offset: [frame as f32 * 3.0, frame as f32 * 2.0],
+        };
+        let start = Instant::now();
+        render_frame(
+            &mut renderer,
+            &mut cache,
+            &mut buffer,
+            width,
+            height,
+            1.0,
+            &annotations,
+            &overlay,
+            None,
+            view,
+            MOTION_QUALITY,
+        );
+        let elapsed = start.elapsed().as_nanos() as u64;
+        if frame >= WARMUP {
+            samples.push(elapsed);
+        }
+    }
+    black_box(&buffer);
+
+    samples.sort_unstable();
+    let median = samples[samples.len() / 2] as f64 / 1_000.0;
+    let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)] as f64 / 1_000.0;
+    println!(
+        "{name}: median={median:.1}us p95={p95:.1}us buffer={width}x{height} mode={mode:?} pan=yes opt={}",
+        opt_level(),
+    );
+}
+
 fn main() {
     let sparse = document(30, 3840.0, 2160.0);
     let small = document(30, 1920.0, 1080.0);
@@ -560,4 +611,7 @@ fn main() {
         None,
         false,
     );
+    backdrop_pan("backdrop-grid-pan", Backdrop::Grid);
+    backdrop_pan("backdrop-dots-pan", Backdrop::Dots);
+    backdrop_pan("backdrop-dim-pan", Backdrop::Black);
 }

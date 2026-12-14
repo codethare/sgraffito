@@ -1525,52 +1525,81 @@ impl ImageCache {
 /// is the canvas view, so the grid and dots pan and zoom with the drawing: they are the canvas's
 /// paper, not a fixed screen texture.
 fn paint_backdrop(pixmap: &mut PixmapMut, mode: Backdrop, scale: f32, view: View) {
-    pixmap.fill(SkColor::TRANSPARENT);
     // A pattern is drawn on the scrim the dim mode is: mid-grey marks on a photograph are neither light
     // nor dark, and they stopped reading over a busy wallpaper. Only the transparent mode leaves the
-    // wallpaper bare.
-    if mode != Backdrop::Transparent {
-        let c = parse_hex(SCRIM_FILL);
-        pixmap.fill(SkColor::from_rgba8(c[0], c[1], c[2], c[3]));
-    }
+    // wallpaper bare. The scrim goes into the band, so the copy carries it too and the surface is filled
+    // once instead of twice.
+    let scrim = parse_hex(SCRIM_FILL);
+    let scrim = SkColor::from_rgba8(scrim[0], scrim[1], scrim[2], scrim[3]);
     match mode {
-        Backdrop::Transparent | Backdrop::Black => {}
+        Backdrop::Transparent => pixmap.fill(SkColor::TRANSPARENT),
+        Backdrop::Black => pixmap.fill(scrim),
         Backdrop::Grid => {
             let c = parse_hex(BACKDROP_GRID_COLOR);
             let color = Color::rgba(c[0], c[1], c[2], c[3]);
-            let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
-            let spacing = (GRID_SPACING * view.zoom * scale).max(1.0);
             let line = (BACKDROP_LINE * scale).max(1.0);
-            let phase = |offset: f32| (offset * scale).rem_euclid(spacing);
-            let mut x = phase(view.offset[0]);
-            while x < w {
-                fill(pixmap, x, 0.0, line, h, color);
-                x += spacing;
-            }
-            let mut y = phase(view.offset[1]);
-            while y < h {
-                fill(pixmap, 0.0, y, w, line, color);
-                y += spacing;
-            }
+            let step = step_pixels(view.zoom, scale);
+            let phase = |offset: f32| (offset * scale).rem_euclid(step);
+            let (sx, sy) = (phase(view.offset[0]), phase(view.offset[1]));
+            tile_band(pixmap, step, |band| {
+                band.fill(scrim);
+                let w = band.width() as f32;
+                let mut x = sx;
+                while x < w {
+                    fill(band, x, 0.0, line, step, color);
+                    x += step;
+                }
+                fill(band, 0.0, sy, w, line, color);
+            });
         }
         Backdrop::Dots => {
             let c = parse_hex(BACKDROP_DOT_COLOR);
             let color = Color::rgba(c[0], c[1], c[2], c[3]);
-            let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
-            let spacing = (GRID_SPACING * view.zoom * scale).max(1.0);
             let dot = (BACKDROP_DOT * scale).max(1.0);
+            let step = step_pixels(view.zoom, scale);
             // A dot sits at the middle of each canvas cell, so its phase carries the half-cell.
-            let phase = |offset: f32| (offset * scale + spacing / 2.0).rem_euclid(spacing);
-            let mut y = phase(view.offset[1]);
-            while y < h {
-                let mut x = phase(view.offset[0]);
+            let phase = |offset: f32| (offset * scale + step / 2.0).rem_euclid(step);
+            let (sx, sy) = (phase(view.offset[0]), phase(view.offset[1]));
+            tile_band(pixmap, step, |band| {
+                band.fill(scrim);
+                let w = band.width() as f32;
+                let mut x = sx;
                 while x < w {
-                    fill(pixmap, x - dot / 2.0, y - dot / 2.0, dot, dot, color);
-                    x += spacing;
+                    fill(band, x - dot / 2.0, sy - dot / 2.0, dot, dot, color);
+                    x += step;
                 }
-                y += spacing;
-            }
+            });
         }
+    }
+}
+
+/// One cell of a periodic backdrop, in device pixels, rounded because the band that carries it is copied
+/// down by whole rows.
+fn step_pixels(zoom: f32, scale: f32) -> f32 {
+    (GRID_SPACING * zoom * scale).round().max(1.0)
+}
+
+/// Paint one cell of a periodic backdrop, scrim included, and copy it down the surface.
+///
+/// Each mark is its own rasteriser call, and tiny-skia builds a coverage mask for every one of them: a
+/// 4K grid painted that way cost 139 ms a frame against 7 ms for a full-surface fill. A band is one cell
+/// tall, so its marks are painted once — 160 of them in a 24-row pixmap, no mask over the surface — and
+/// the rest of the backdrop is a memcpy per cell row.
+fn tile_band(pixmap: &mut PixmapMut, step: f32, paint_band: impl FnOnce(&mut PixmapMut)) {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let rows = (step as u32).clamp(1, height.max(1));
+    let Some(mut band) = Pixmap::new(width, rows) else {
+        return;
+    };
+    paint_band(&mut band.as_mut());
+    let stride = width as usize * 4;
+    let source = band.data();
+    let mut y = 0u32;
+    while y < height {
+        let take = (height - y).min(rows) as usize * stride;
+        let at = y as usize * stride;
+        pixmap.data_mut()[at..at + take].copy_from_slice(&source[..take]);
+        y += rows;
     }
 }
 
@@ -1703,7 +1732,6 @@ pub struct FrameCache {
     /// The wallpaper behind the document, rasterised once per view and mode. It is independent of
     /// the document, so a document change rebuilds the base by copying this layer rather than
     /// repainting the grid or the scrim.
-    backdrop: BackdropLayer,
     base: BaseLayer,
     /// The hand-drawn path commands of the committed elements, keyed by their full geometry and
     /// style. A raster rebuild after a pan or a zoom reuses the marks instead of re-rolling them.
@@ -1742,23 +1770,6 @@ struct SketchEntry {
     segs: Vec<Seg>,
     /// The request that last used the entry; the smallest is the one evicted first.
     used: u64,
-}
-
-/// The wallpaper of one surface: the pattern the document is drawn on. Its key is the surface it
-/// was cut for, so a resize, a rescale, a pan or a mode switch refills it and nothing else does.
-#[derive(Default)]
-pub(crate) struct BackdropLayer {
-    pixmap: Option<Pixmap>,
-    key: Option<BackdropKey>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct BackdropKey {
-    width: u32,
-    height: u32,
-    scale: f32,
-    view: View,
-    mode: Backdrop,
 }
 
 /// The committed document of one output, rasterised into a pixmap that every frame fills from.
@@ -1913,60 +1924,6 @@ fn sketch_key(content: impl Fn(&mut DefaultHasher)) -> SketchKey {
     }
 }
 
-impl BackdropLayer {
-    /// Clear `target` and lay the wallpaper on it, copying the cached layer when this surface has
-    /// painted the same view and mode before. `target` and the layer are always the same size: the
-    /// key states it, and a resize refills the layer.
-    fn fill_into(&mut self, target: &mut PixmapMut, scale: f32, view: View, mode: Backdrop) {
-        // A transparent or solid backdrop is one memset: a cached copy costs the same memory
-        // bandwidth while holding a whole surface, so only the periodic patterns are layered. A
-        // switch away from a pattern also releases the layer.
-        if matches!(mode, Backdrop::Transparent | Backdrop::Black) {
-            self.pixmap = None;
-            self.key = None;
-            paint_backdrop(target, mode, scale, view);
-            return;
-        }
-        let (width, height) = (target.width(), target.height());
-        let key = BackdropKey {
-            width,
-            height,
-            scale,
-            view,
-            mode,
-        };
-        if self.key.as_ref() != Some(&key) {
-            let reuse = self
-                .pixmap
-                .as_ref()
-                .is_some_and(|pm| pm.width() == width && pm.height() == height);
-            if !reuse {
-                self.pixmap = Pixmap::new(width, height);
-            }
-            match self.pixmap.as_mut() {
-                Some(pixmap) => {
-                    paint_backdrop(&mut pixmap.as_mut(), mode, scale, view);
-                    self.key = Some(key);
-                }
-                None => {
-                    // No layer to spare: paint the frame's own pixmap, as the uncached path did.
-                    self.key = None;
-                    paint_backdrop(target, mode, scale, view);
-                    return;
-                }
-            }
-        }
-        match self.pixmap.as_ref() {
-            Some(pixmap) if pixmap.width() == width && pixmap.height() == height => {
-                // Both are tightly packed RGBA rows of the same size, so the whole backdrop is one
-                // copy and the document drawing starts from a known background.
-                target.data_mut().copy_from_slice(pixmap.data());
-            }
-            _ => paint_backdrop(target, mode, scale, view),
-        }
-    }
-}
-
 impl TextLayoutCache {
     pub(crate) fn invalidate(&mut self) {
         self.scale = 0.0;
@@ -2023,9 +1980,9 @@ impl TextLayoutCache {
 impl FrameCache {
     /// Drop the caches derived from the document; the next frame rebuilds them. The daemon calls
     /// this whenever the document changes, an output is resized or rescaled, or the output's bucket
-    /// changes. The backdrop and sketch layers stay: both are keyed by their own content, so they
-    /// cannot serve a stale pixel or mark, and keeping them is what lets a rebuilt document reuse
-    /// the wallpaper and the hand-drawn paths it already paid for.
+    /// changes. The sketch layer stays: it is keyed by its own content, so it cannot serve a stale
+    /// mark, and keeping it is what lets a rebuilt document reuse the hand-drawn paths it already
+    /// paid for.
     pub fn invalidate(&mut self) {
         self.text.invalidate();
         self.base.invalidate();
@@ -2167,7 +2124,6 @@ impl Renderer {
     ) {
         let FrameCache {
             text,
-            backdrop: backdrop_layer,
             base,
             sketch,
             coarse,
@@ -2215,7 +2171,6 @@ impl Renderer {
                     screen,
                     &mut *text,
                     &mut *sketch,
-                    Some(&mut *backdrop_layer),
                     skip,
                     backdrop,
                 )
@@ -2244,16 +2199,7 @@ impl Renderer {
                     quality,
                 );
             } else {
-                self.draw_document(
-                    &mut pixmap,
-                    ann,
-                    screen,
-                    text,
-                    sketch,
-                    Some(backdrop_layer),
-                    skip,
-                    backdrop,
-                );
+                self.draw_document(&mut pixmap, ann, screen, text, sketch, skip, backdrop);
             }
         }
         let surface = (width, height);
@@ -3062,16 +3008,10 @@ impl Renderer {
         screen: Screen,
         text: &mut TextLayoutCache,
         sketch: &mut SketchCache,
-        backdrop_layer: Option<&mut BackdropLayer>,
         skip: &[ItemId],
         backdrop: Backdrop,
     ) {
-        // The backdrop is its own reusable layer. Without one (the coarse rung) it is painted here,
-        // which is what the uncached path always did.
-        match backdrop_layer {
-            Some(layer) => layer.fill_into(pixmap, screen.scale, screen.view, backdrop),
-            None => paint_backdrop(pixmap, backdrop, screen.scale, screen.view),
-        }
+        paint_backdrop(pixmap, backdrop, screen.scale, screen.view);
         let surface = (pixmap.width(), pixmap.height());
         for (index, s) in ann.strokes.iter().enumerate() {
             if skip.contains(&ItemId::Stroke(index)) {
@@ -3178,7 +3118,7 @@ impl Renderer {
         let factor = (1.0 / quality.max(f32::EPSILON)).round().max(1.0) as u32;
         let (tw, th) = (target.width(), target.height());
         if factor < 2 {
-            self.draw_document(target, ann, screen, text, sketch, None, skip, backdrop);
+            self.draw_document(target, ann, screen, text, sketch, skip, backdrop);
             return;
         }
         let (w, h) = (tw.div_ceil(factor), th.div_ceil(factor));
@@ -3190,7 +3130,7 @@ impl Renderer {
         }
         let Some(pixmap) = coarse.as_mut() else {
             // No pixmap to spare: the frame is drawn at full resolution rather than left stale.
-            self.draw_document(target, ann, screen, text, sketch, None, skip, backdrop);
+            self.draw_document(target, ann, screen, text, sketch, skip, backdrop);
             return;
         };
         // The same document on a smaller surface: the *view* is what shrinks, once — a device pixel is
@@ -3212,7 +3152,6 @@ impl Renderer {
             coarse_screen,
             text,
             sketch,
-            None,
             skip,
             backdrop,
         );
@@ -5798,7 +5737,13 @@ fn draw_selection(pixmap: &mut PixmapMut, frame: Rect, screen: Screen) {
         ..Default::default()
     };
     if let Some(path) = rounded_rect_path(screen.ui_rect(frame), 0.0) {
-        pixmap.stroke_path(&path, &paint, &hairline, Transform::identity(), None);
+        pixmap.stroke_path(
+            &path,
+            &paint,
+            &hairline,
+            tiny_skia::Transform::identity(),
+            None,
+        );
     }
     // The stem is what makes the rotation handle read as part of the frame rather than as a dot
     // that floats above it.
@@ -5808,7 +5753,13 @@ fn draw_selection(pixmap: &mut PixmapMut, frame: Rect, screen: Screen) {
     stem.move_to(middle_top[0] * screen.scale, middle_top[1] * screen.scale);
     stem.line_to(knob[0] * screen.scale, knob[1] * screen.scale);
     if let Some(path) = stem.finish() {
-        pixmap.stroke_path(&path, &paint, &hairline, Transform::identity(), None);
+        pixmap.stroke_path(
+            &path,
+            &paint,
+            &hairline,
+            tiny_skia::Transform::identity(),
+            None,
+        );
     }
     for point in Handle::ALL.iter().map(|h| h.point(frame)).chain([knob]) {
         let mut dot = PathBuilder::new();
@@ -5895,7 +5846,13 @@ fn draw_marquee(pixmap: &mut PixmapMut, marquee: Rect, screen: Screen) {
         width: screen.ui(TOOLBAR_HAIRLINE),
         ..Default::default()
     };
-    pixmap.stroke_path(&path, &paint, &hairline, Transform::identity(), None);
+    pixmap.stroke_path(
+        &path,
+        &paint,
+        &hairline,
+        tiny_skia::Transform::identity(),
+        None,
+    );
 }
 
 /// Whether two toolbar states lay out the same rail. The transition progress is not part of the
@@ -7035,7 +6992,13 @@ fn draw_chip(
         line_cap: LineCap::Round,
         ..Default::default()
     };
-    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    pixmap.stroke_path(
+        &path,
+        &paint,
+        &stroke,
+        tiny_skia::Transform::identity(),
+        None,
+    );
 }
 
 fn round_rect(
@@ -7067,7 +7030,13 @@ fn round_rect(
             line_cap: LineCap::Round,
             ..Default::default()
         };
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        pixmap.stroke_path(
+            &path,
+            &paint,
+            &stroke,
+            tiny_skia::Transform::identity(),
+            None,
+        );
     }
 }
 
@@ -7281,12 +7250,24 @@ fn draw_icon(
     if icon == Icon::Scrim {
         // A square, half of it solid: what the backdrop does, in one glyph.
         if let Some(square) = rounded_rect_path(box_, 2.0 * scale) {
-            pixmap.stroke_path(&square, &paint, &stroke, Transform::identity(), None);
+            pixmap.stroke_path(
+                &square,
+                &paint,
+                &stroke,
+                tiny_skia::Transform::identity(),
+                None,
+            );
             let mut half = PathBuilder::new();
             half.move_to(x, y + h * 0.5);
             half.line_to(x + w, y + h * 0.5);
             if let Some(path) = half.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(
+                    &path,
+                    &paint,
+                    &stroke,
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
             }
             let mut solid = PathBuilder::new();
             solid.move_to(x + w * 0.25, y + h * 0.25);
@@ -7314,11 +7295,23 @@ fn draw_icon(
             line.move_to(x + w * 0.18, y + h * fraction);
             line.line_to(x + w * (0.18 + width), y + h * fraction);
             if let Some(path) = line.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(
+                    &path,
+                    &paint,
+                    &stroke,
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
             }
         }
         if let Some(square) = rounded_rect_path(box_, 3.0 * scale) {
-            pixmap.stroke_path(&square, &paint, &stroke, Transform::identity(), None);
+            pixmap.stroke_path(
+                &square,
+                &paint,
+                &stroke,
+                tiny_skia::Transform::identity(),
+                None,
+            );
         }
         return;
     }
@@ -7329,7 +7322,13 @@ fn draw_icon(
             line.move_to(x + w * from.0, y + h * from.1);
             line.line_to(x + w * to.0, y + h * to.1);
             if let Some(path) = line.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(
+                    &path,
+                    &paint,
+                    &stroke,
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
             }
         }
         return;
@@ -7340,7 +7339,13 @@ fn draw_icon(
         body.move_to(x + w * 0.3, y + h * 0.8);
         body.line_to(x + w * 0.75, y + h * 0.2);
         if let Some(path) = body.finish() {
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            pixmap.stroke_path(
+                &path,
+                &paint,
+                &stroke,
+                tiny_skia::Transform::identity(),
+                None,
+            );
         }
         let mut tip = PathBuilder::new();
         tip.move_to(x + w * 0.3, y + h * 0.8);
@@ -7377,7 +7382,13 @@ fn draw_icon(
         hand.move_to(x + w * 0.28, y + h * 0.95);
         hand.line_to(x + w * 0.72, y + h * 0.95);
         if let Some(path) = hand.finish() {
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            pixmap.stroke_path(
+                &path,
+                &paint,
+                &stroke,
+                tiny_skia::Transform::identity(),
+                None,
+            );
         }
         return;
     }
@@ -7479,7 +7490,13 @@ fn draw_icon(
                     width: TOOLBAR_HAIRLINE * scale,
                     ..Default::default()
                 };
-                pixmap.stroke_path(&frame, &paint, &thin, Transform::identity(), None);
+                pixmap.stroke_path(
+                    &frame,
+                    &paint,
+                    &thin,
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
             }
             for corner in [[x, y], [x + w, y], [x + w, y + h], [x, y + h]] {
                 let mut dot = PathBuilder::new();
@@ -7637,7 +7654,13 @@ fn draw_icon(
         | Icon::Arrow => return,
     }
     if let Some(path) = path.finish() {
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        pixmap.stroke_path(
+            &path,
+            &paint,
+            &stroke,
+            tiny_skia::Transform::identity(),
+            None,
+        );
     }
     for path in filled {
         pixmap.fill_path(
@@ -8015,7 +8038,13 @@ fn draw_shape_with(
     let Some(path) = path else {
         return;
     };
-    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    pixmap.stroke_path(
+        &path,
+        &paint,
+        &stroke,
+        tiny_skia::Transform::identity(),
+        None,
+    );
 }
 
 /// The head of an arrow, filled with the shape's colour. Shared by both inks: a filled head is a
@@ -8195,7 +8224,7 @@ fn draw_exact_shape(
         ShapeKind::Image => {}
         ShapeKind::Circle | ShapeKind::Rect | ShapeKind::Diamond => {
             if let Some(path) = closed_shape_path(s, screen) {
-                pixmap.stroke_path(&path, paint, stroke, Transform::identity(), None);
+                pixmap.stroke_path(&path, paint, stroke, tiny_skia::Transform::identity(), None);
             }
         }
         ShapeKind::Line | ShapeKind::Arrow => {
@@ -8209,7 +8238,13 @@ fn draw_exact_shape(
                     pb.line_to(point[0], point[1]);
                 }
                 if let Some(path) = pb.finish() {
-                    pixmap.stroke_path(&path, paint, stroke, Transform::identity(), None);
+                    pixmap.stroke_path(
+                        &path,
+                        paint,
+                        stroke,
+                        tiny_skia::Transform::identity(),
+                        None,
+                    );
                 }
             }
             if s.kind == ShapeKind::Arrow {
@@ -8317,7 +8352,13 @@ fn draw_eraser_marker(pixmap: &mut PixmapMut, at: [f32; 2], scale: f32) {
         line_cap: LineCap::Round,
         ..Default::default()
     };
-    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    pixmap.stroke_path(
+        &path,
+        &paint,
+        &stroke,
+        tiny_skia::Transform::identity(),
+        None,
+    );
 }
 
 /// Blend `Color` (alpha included) into a premultiplied buffer using src-over.
