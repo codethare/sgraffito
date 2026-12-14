@@ -74,9 +74,15 @@ One segment of a **Linear Element** passing through the inside of a **Closed Sha
 two ends. Counted per edge and per shape in the way; touching an outline is not a piercing.
 _Avoid_: overlap, crossing (a crossing is two edges meeting, a piercing is an edge entering a shape)
 
+**Crossing**:
+Two **Linear Elements** of one drawing passing through each other. Counted per pair, like a **Piercing**; an
+edge that only meets another at a shared node is not a crossing.
+_Avoid_: overlap, tangle (a tangle is what several crossings read as)
+
 **Fit**:
-A candidate arrangement of a **Reply**, judged first by whether it has any **Piercing** and only then by its
-cost. A clean reading outranks a cheaper dirty one, whatever the difference in size.
+A candidate arrangement of a **Reply**, judged first by whether it has any **Piercing**, then by how many
+**Crossings** it draws, and only then by its cost. A clean reading outranks a cheaper dirty one, whatever the
+difference in size, and an arrangement with no clean candidate at all is refused rather than drawn.
 
 **Reply**:
 What the assistant answers with: prose, then at most one fenced diagram block. The block is the part the board
