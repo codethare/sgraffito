@@ -3412,6 +3412,13 @@ impl Renderer {
                             h: CARD_HINT_H.min(capsule.h),
                         }
                     });
+                // A caption is not part of the block: the pointer is on a square, and the wash, the accent
+                // and the press all paint that square — never the room the pill floats over.
+                let (block, radius) = if caption.is_some() {
+                    (square, TOOLBAR_RADIUS * scale)
+                } else {
+                    (block, radius)
+                };
                 let hovered =
                     control.block.action.is_some() && control.block.action == toolbar.hover;
                 // A block already selected keeps its accent: `active` outranks the press, so a tool
@@ -3496,26 +3503,6 @@ impl Renderer {
                             round_rect(pixmap, block, radius, parse_hex(TOOLBAR_PRESS_FILL), None);
                         } else if hovered {
                             round_rect(pixmap, block, radius, parse_hex(TOOLBAR_HOVER_FILL), None);
-                        }
-                        // A stretched block paints its square, not its capsule: the capsule is the
-                        // caption's, and the face the pointer and the press are on is the square.
-                        if (hovered || pressed)
-                            && !control.block.active
-                            && control.block.column == 0
-                            && control.stretched
-                        {
-                            let wash = if pressed {
-                                TOOLBAR_PRESS_FILL
-                            } else {
-                                TOOLBAR_HOVER_FILL
-                            };
-                            round_rect(
-                                pixmap,
-                                square,
-                                TOOLBAR_RADIUS * scale,
-                                parse_hex(wash),
-                                None,
-                            );
                         }
                         // What the block draws stays where it is and the capsule grows to its right,
                         // so the block reads as the same square, stretched. An icon or the readout's
