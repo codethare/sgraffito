@@ -4794,8 +4794,8 @@ mod tests {
         };
         assert_eq!(covered.score(), 100.0 + 10.0 * OVERLAP_COST);
         assert!(
-            OVERLAP_COST >= 10.0,
-            "a covered place can be bought too cheaply"
+            covered.score() > 2.0 * covered.width,
+            "covering the board is cheap"
         );
     }
 
