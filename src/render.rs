@@ -3390,6 +3390,28 @@ impl Renderer {
                     w: TOOLBAR_BLOCK * scale,
                     h: TOOLBAR_BLOCK * scale,
                 };
+                // A rail block's caption is its own pill, set clear of the block: the rail stays a square and
+                // the words float beside it, the way the selection card's hint sits above its control. The
+                // drawer and a panel row are lists, and their capsules are still the row itself.
+                let caption = (control.stretched
+                    && control.block.column == 0
+                    && capsule.w > TOOLBAR_BLOCK + 0.01)
+                    .then(|| {
+                        let clear = TOOLBAR_BLOCK + TOOLBAR_LABEL_GAP;
+                        let block_left =
+                            square_local.x + square_local.w / 2.0 < capsule.x + capsule.w / 2.0;
+                        let width = (capsule.w - clear).max(0.0);
+                        Rect {
+                            x: if block_left {
+                                capsule.x + clear
+                            } else {
+                                capsule.x
+                            },
+                            y: capsule.y + (capsule.h - CARD_HINT_H.min(capsule.h)) / 2.0,
+                            w: width,
+                            h: CARD_HINT_H.min(capsule.h),
+                        }
+                    });
                 let hovered =
                     control.block.action.is_some() && control.block.action == toolbar.hover;
                 // A block already selected keeps its accent: `active` outranks the press, so a tool
@@ -3466,7 +3488,7 @@ impl Renderer {
                                     None,
                                 );
                             }
-                        } else if control.stretched {
+                        } else if control.stretched && caption.is_none() {
                             round_rect(pixmap, block, radius, parse_hex(TOOLBAR_BLOCK_FILL), None);
                         } else if control.block.active {
                             round_rect(pixmap, block, radius, parse_hex(TOOLBAR_ACCENT), None);
@@ -3602,12 +3624,41 @@ impl Renderer {
                 };
                 // A search result states its own line, run by run: the label would be drawn under them.
                 let own_runs = matches!(control.block.mark, Mark::Hit(_));
+                if let Some(pill) = caption {
+                    round_rect(
+                        pixmap,
+                        Rect {
+                            x: pill.x * scale,
+                            y: pill.y * scale,
+                            w: pill.w * scale,
+                            h: pill.h * scale,
+                        },
+                        TOOLBAR_RADIUS * scale,
+                        parse_hex(TOOLBAR_PLATE_FILL),
+                        Some((parse_hex(TOOLBAR_CARD_EDGE), TOOLBAR_HAIRLINE * scale)),
+                    );
+                }
                 if (control.stretched || bare) && !label.is_empty() && !own_runs {
                     let text_width = self.text_width(label, TOOLBAR_TEXT_SIZE);
+                    let (at_x, at_y, at_h) = match caption {
+                        Some(pill) => {
+                            let at_x = if position == ToolbarPosition::Right {
+                                pill.x + pill.w - TOOLBAR_LABEL_PAD - text_width
+                            } else {
+                                pill.x + TOOLBAR_LABEL_PAD
+                            };
+                            (at_x, pill.y, pill.h)
+                        }
+                        None => (
+                            label_origin(position, capsule, bare, text_width),
+                            capsule.y,
+                            TOOLBAR_BLOCK,
+                        ),
+                    };
                     let item = toolbar_text(
-                        label_origin(position, capsule, bare, text_width),
-                        capsule.y,
-                        TOOLBAR_BLOCK,
+                        at_x,
+                        at_y,
+                        at_h,
                         TOOLBAR_TEXT_SIZE,
                         if field.is_some() {
                             TOOLBAR_FOREGROUND
@@ -3616,12 +3667,15 @@ impl Renderer {
                         },
                         label,
                     );
-                    // The label is uncovered by the capsule growing over it: a glyph appears once
-                    // the edge has passed it, and at rest the edge is past its trailing padding.
+                    // The label is uncovered by the pill growing over it: a glyph appears once the edge has
+                    // passed it, and at rest the edge is past its trailing padding.
                     let reveal = if position == ToolbarPosition::Right {
-                        Reveal::Before(capsule.x + buttons_w)
+                        Reveal::Before(caption.map_or(capsule.x, |pill| pill.x) + buttons_w)
                     } else {
-                        Reveal::After(capsule.x + capsule.w - buttons_w)
+                        Reveal::After(
+                            caption.map_or(capsule.x + capsule.w, |pill| pill.x + pill.w)
+                                - buttons_w,
+                        )
                     };
                     self.draw_text_with(
                         pixmap,
@@ -4536,6 +4590,16 @@ impl Renderer {
                 // text is centred in the control rather than pushed against one end of it.
                 Some(label) if bare && label + 2.0 * TOOLBAR_LABEL_PAD <= ceiling => {
                     label + 2.0 * TOOLBAR_LABEL_PAD
+                }
+                // A hovered rail block's caption is a pill of its own, set clear of the block with a pad on
+                // each side of the word: the reserve carries both pads so the pill never clips its label.
+                Some(label)
+                    if column == 0
+                        && !bare
+                        && TOOLBAR_BLOCK + TOOLBAR_LABEL_GAP + label + 2.0 * TOOLBAR_LABEL_PAD
+                            <= ceiling =>
+                {
+                    TOOLBAR_BLOCK + TOOLBAR_LABEL_GAP + label + 2.0 * TOOLBAR_LABEL_PAD
                 }
                 Some(label)
                     if TOOLBAR_BLOCK + TOOLBAR_LABEL_GAP + label + TOOLBAR_LABEL_PAD <= ceiling =>

@@ -1216,9 +1216,9 @@ fn the_capsule_keeps_room_around_its_label() {
     );
     let label_start = *glyphs
         .iter()
-        .find(|x| (**x as f32) > ox + 30.0)
+        .find(|x| (**x as f32) > ox + 36.0)
         .expect("the label was not drawn") as f32;
-    let block_end = ox + 30.0;
+    let block_end = ox + 36.0;
     assert!(
         label_start - block_end >= GAP - 1.0,
         "only {:.1} pt between the block and its label",
@@ -1249,7 +1249,7 @@ fn the_pop_out_edge_uncovers_the_label() {
     let label_end = |buf: &[u8]| {
         (0..w)
             .rev()
-            .find(|x| *x as f32 > ox + 30.0 && bright(buf, w, *x, row))
+            .find(|x| *x as f32 > ox + 36.0 && bright(buf, w, *x, row))
     };
     let (closed, half, open) = (
         rail_frame(w, h, &wheel, Some(text), 0.0),
