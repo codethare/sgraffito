@@ -1,6 +1,6 @@
 use sgraffito::canvas::{
-    Board, ERASER_THRESHOLD, ItemId, LinearHandle, PALETTE, Rect, SEED_MAX_CHARS, Shape, ShapeKind,
-    Stroke, TextItem, View, linear_handle_at, seed_of, selected_linear,
+    Attachment, Board, ERASER_THRESHOLD, ItemId, LinearHandle, PALETTE, Rect, SEED_MAX_CHARS,
+    Shape, ShapeKind, Stroke, TextItem, View, linear_handle_at, seed_of, selected_linear,
 };
 use sgraffito::sketch::SKETCH_SLACK;
 
@@ -3115,4 +3115,46 @@ fn a_seed_stops_naming_words_it_cannot_carry() {
     let seed = seed_of(&a, &[ItemId::Text(0), ItemId::Text(1)]).unwrap();
     assert!(seed.text.len() <= SEED_MAX_CHARS, "{}", seed.text.len());
     assert!(!seed.text.contains("tail") || seed.text.len() <= SEED_MAX_CHARS);
+}
+
+/// An edge bound to a rounded box meets the curve the box is drawn with, not the corner of the box it
+/// fits in: the corner is a few pixels outside the ink, which is the gap a diagonal line used to show.
+#[test]
+fn a_bound_line_meets_a_rounded_box_on_its_curve() {
+    let mut shape = Shape {
+        kind: ShapeKind::Rect,
+        color: "#e01b24".into(),
+        width: 3.0,
+        from: [0.0, 0.0],
+        to: [100.0, 100.0],
+        rotate: 0.0,
+        points: Vec::new(),
+        roundness: Some(2),
+        id: 1,
+        attach: [None, None],
+        fill: None,
+        file: None,
+        exact: true,
+    };
+    // A quarter of the short side: 25, over a core of 25 by 25.
+    let corner = shape.attachment_point(Attachment {
+        shape: 1,
+        at: [1.0, -1.0],
+    });
+    let reach = ((corner[0] - 50.0).powi(2) + (corner[1] - 50.0).powi(2)).sqrt();
+    let curve = 25.0 * std::f32::consts::SQRT_2 + 25.0;
+    assert!(
+        (reach - curve).abs() < 1.5,
+        "the end is {reach:.1} from the centre, the curve is {curve:.1}: {corner:?}"
+    );
+    // A stadium's core has no height, and its flat side is where the ray must leave.
+    shape.roundness = Some(3);
+    let side = shape.attachment_point(Attachment {
+        shape: 1,
+        at: [1.0, 0.1],
+    });
+    assert!(
+        side[0] > 99.0 && side[1] < 60.0,
+        "the end left the stadium through its corner circle: {side:?}"
+    );
 }

@@ -662,7 +662,7 @@ fn invariant_tree(seed: &mut u64, index: usize) -> MindNode {
 /// The first geometry fault in a laid-out map: two node boxes sharing more than a pixel, or an edge
 /// drawn through a box it is not attached to.
 fn first_layout_problem(board: &sgraffito::canvas::Board, color: &str) -> Option<String> {
-    let nodes: Vec<(u64, sgraffito::canvas::Rect)> = board
+    let nodes: Vec<(u64, sgraffito::canvas::Rect, f32)> = board
         .shapes
         .iter()
         .filter(|shape| shape.kind == ShapeKind::Rect && shape.color == color)
@@ -677,19 +677,33 @@ fn first_layout_problem(board: &sgraffito::canvas::Board, color: &str) -> Option
                 shape.from[1].min(shape.to[1]),
                 shape.from[1].max(shape.to[1]),
             );
-            (
-                shape.id,
-                sgraffito::canvas::Rect {
-                    x: x0,
-                    y: y0,
-                    w: x1 - x0,
-                    h: y1 - y0,
-                },
-            )
+            let bounds = sgraffito::canvas::Rect {
+                x: x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+            };
+            // A rounded frame's drawn outline is set in from its box, and an edge that meets it there is
+            // meeting the shape rather than entering it.
+            let radius = shape.roundness.map_or(0.0, |kind| {
+                sgraffito::canvas::rounded_rect_radius(bounds, kind)
+            });
+            (shape.id, bounds, radius)
         })
         .collect();
-    for (index, (id, a)) in nodes.iter().enumerate() {
-        for (other_id, b) in &nodes[index + 1..] {
+    /// Whether a point is inside the rounded frame the node is drawn as.
+    fn inside(p: [f32; 2], box_: sgraffito::canvas::Rect, radius: f32) -> bool {
+        let half = [box_.w / 2.0, box_.h / 2.0];
+        let r = radius.min(half[0]).min(half[1]);
+        let core = [(half[0] - r).max(0.0), (half[1] - r).max(0.0)];
+        let d = [
+            ((p[0] - (box_.x + half[0])).abs() - core[0]).max(0.0),
+            ((p[1] - (box_.y + half[1])).abs() - core[1]).max(0.0),
+        ];
+        (d[0] * d[0] + d[1] * d[1]).sqrt() < r - 1.0
+    }
+    for (index, (id, a, _)) in nodes.iter().enumerate() {
+        for (other_id, b, _) in &nodes[index + 1..] {
             let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
             let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
             if w > 1.0 && h > 1.0 {
@@ -702,10 +716,10 @@ fn first_layout_problem(board: &sgraffito::canvas::Board, color: &str) -> Option
         .iter()
         .filter(|shape| shape.kind == ShapeKind::Line)
     {
-        let ends: Vec<u64> = line.attach.iter().flatten().map(|a| a.shape).collect();
         // An edge leaves and enters the shapes it joins, so its path is held out of *every* box: a vertex
         // a route left inside the node it attaches to used to draw a stub into the node's own middle and
         // back out. The end points sit on the borders, so the boxes are read a pixel inside.
+        let ends: Vec<u64> = line.attach.iter().flatten().map(|a| a.shape).collect();
         let mut points = vec![line.from];
         points.extend(line.points.iter().copied());
         points.push(line.to);
@@ -732,16 +746,11 @@ fn first_layout_problem(board: &sgraffito::canvas::Board, color: &str) -> Option
                     pair[0][0] + (pair[1][0] - pair[0][0]) * t,
                     pair[0][1] + (pair[1][1] - pair[0][1]) * t,
                 ];
-                for (id, box_) in &nodes {
-                    // An edge legitimately meets the border of the shape it joins, and the trace wanders a
-                    // couple of pixels over it; a route that kept a vertex on the way in sat tens of pixels
-                    // deep, so the border is read a few pixels in rather than exactly.
-                    let inset = if ends.contains(id) { 3.0 } else { 0.0 };
-                    if p[0] > box_.x + inset
-                        && p[0] < box_.x + box_.w - inset
-                        && p[1] > box_.y + inset
-                        && p[1] < box_.y + box_.h - inset
-                    {
+                for (id, box_, radius) in &nodes {
+                    // The route is held out of every frame, its own two included: a vertex left inside the
+                    // node it attaches to drew a stub into the node's middle and back out. The outline it
+                    // must stay out of is the drawn figure, so a rounded corner is not read as an entry.
+                    if inside(p, *box_, *radius) {
                         let what = if ends.contains(id) {
                             "runs"
                         } else {

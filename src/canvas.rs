@@ -2130,6 +2130,18 @@ fn remove_indices<T>(list: &mut Vec<T>, mut indices: Vec<usize>) {
     }
 }
 
+/// The corner radius a rounded rectangle has: a full stadium at roundness kind `3`, and otherwise a quarter
+/// of the short side, clamped so a small box still shows a corner and a large one does not balloon. It is
+/// here rather than in the renderer because the outline it describes is also what a bound line attaches to.
+pub fn rounded_rect_radius(box_: Rect, roundness: u8) -> f32 {
+    let short = box_.w.min(box_.h);
+    if roundness == 3 {
+        short / 2.0
+    } else {
+        (short * 0.25).clamp(4.0, 28.0)
+    }
+}
+
 impl Shape {
     /// The shape's centre and half-extents, in logical pixels.
     pub fn box_geometry(&self) -> ([f32; 2], [f32; 2]) {
@@ -2297,6 +2309,60 @@ impl Shape {
                     centre[1],
                 ]
             };
+        }
+        // A rounded rectangle is its own smaller rectangle grown by the corner radius, so the ray leaves it
+        // at the core's exit plus one radius along the ray. The box's corner is not on that curve, which is
+        // why a diagonal line used to stop a few pixels short of the shape it was bound to.
+        if self.kind == ShapeKind::Rect
+            && let Some(roundness) = self.roundness
+        {
+            let radius = rounded_rect_radius(
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 2.0 * half[0],
+                    h: 2.0 * half[1],
+                },
+                roundness,
+            )
+            .min(half[0])
+            .min(half[1]);
+            let length = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            if radius > 0.5 && length > f32::EPSILON {
+                let unit = [d[0] / length, d[1] / length];
+                // The figure is the core rectangle grown by the radius, so the ray leaves it either through
+                // a straight side — `(core + radius) / |u|` on that axis — or through a corner, which is
+                // where the distance to the core's far corner equals the radius. The corner answer only
+                // counts when it is past both sides' slabs; a stadium's core has no height, and taking the
+                // first side's exit there collapsed every endpoint onto the corner circle.
+                let core = [half[0] - radius, half[1] - radius];
+                let side = |half: f32, dir: f32| {
+                    if dir.abs() <= f32::EPSILON {
+                        f32::INFINITY
+                    } else {
+                        (half + radius) / dir.abs()
+                    }
+                };
+                let (ux, uy) = (unit[0].abs(), unit[1].abs());
+                let flat = side(core[0], unit[0]).min(side(core[1], unit[1]));
+                let quadratic = -2.0 * (ux * core[0] + uy * core[1]);
+                let constant = core[0] * core[0] + core[1] * core[1] - radius * radius;
+                let discriminant = quadratic * quadratic - 4.0 * constant;
+                let corner = if discriminant >= 0.0 {
+                    (-quadratic + discriminant.sqrt()) / 2.0
+                } else {
+                    f32::INFINITY
+                };
+                let reach = if corner.is_finite() && corner * ux > core[0] && corner * uy > core[1]
+                {
+                    corner
+                } else {
+                    flat
+                };
+                if reach.is_finite() {
+                    return [centre[0] + unit[0] * reach, centre[1] + unit[1] * reach];
+                }
+            }
         }
         let (u, v) = (d[0] / half[0], d[1] / half[1]);
         let (u, v) = if u.abs() <= f32::EPSILON && v.abs() <= f32::EPSILON {

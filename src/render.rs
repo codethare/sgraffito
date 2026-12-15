@@ -7717,18 +7717,6 @@ fn sketch_path(segs: &[Seg], screen: Screen) -> Option<tiny_skia::Path> {
     pb.finish()
 }
 
-/// The corner radius a rounded rectangle is drawn with: a full stadium at roundness kind `3`, and
-/// otherwise a quarter of the short side, clamped so a small box still shows a corner and a large one
-/// does not balloon.
-fn rounded_rect_radius(box_: Rect, roundness: u8) -> f32 {
-    let short = box_.w.min(box_.h);
-    if roundness == 3 {
-        short / 2.0
-    } else {
-        (short * 0.25).clamp(4.0, 28.0)
-    }
-}
-
 /// The shape's body as hand-drawn commands, in canvas coordinates. An arrow adds the outline of its
 /// head, which is traced over the head's fill.
 ///
@@ -7745,7 +7733,7 @@ pub fn sketched_shape(s: &Shape, seed: u64) -> Vec<Seg> {
         ),
         ShapeKind::Rect => match s.roundness {
             Some(kind) if kind >= 2 => {
-                let radius = rounded_rect_radius(box_, kind);
+                let radius = crate::canvas::rounded_rect_radius(box_, kind);
                 sketch::outline(&sketch::rounded_rect_outline(box_, radius), s.width, seed)
             }
             _ => sketch::closed(
@@ -8088,7 +8076,7 @@ fn sketch_fill_path(s: &Shape, screen: Screen) -> Option<tiny_skia::Path> {
         ),
         ShapeKind::Rect => match s.roundness {
             Some(kind) if kind >= 2 => {
-                let radius = rounded_rect_radius(box_, kind);
+                let radius = crate::canvas::rounded_rect_radius(box_, kind);
                 sketch::outline_fill(
                     &sketch::rounded_rect_outline(box_, radius),
                     s.width,
@@ -8164,7 +8152,7 @@ fn closed_shape_path(s: &Shape, screen: Screen) -> Option<tiny_skia::Path> {
             // exact rounded rectangle, built at the same radius and then turned with the path.
             Some(kind) if kind >= 2 => {
                 let canvas = rect_of(s.from, s.to);
-                let radius = screen.len(rounded_rect_radius(canvas, kind));
+                let radius = screen.len(crate::canvas::rounded_rect_radius(canvas, kind));
                 push_rounded_rect_path(&mut pb, box_, radius);
             }
             _ => pb.push_rect(rect),

@@ -2889,14 +2889,14 @@ pub fn crossings_of(board: &Board) -> usize {
 /// Reading is a translation of the map, and a translation does not change which of its own boxes an edge
 /// enters, so a layout can be judged before its place is known.
 pub fn piercings_of(board: &Board) -> usize {
-    let closed: Vec<(u64, Rect)> = board
+    let closed: Vec<(&Shape, Rect)> = board
         .shapes
         .iter()
         .enumerate()
         .filter(|(_, shape)| shape.kind.is_closed())
         .filter_map(|(index, shape)| {
             let bounds = item_bounds(board, ItemId::Shape(index))?;
-            Some((shape.id, inside_of(shape, bounds)))
+            Some((shape, bounds))
         })
         .collect();
     let mut pierced = 0;
@@ -2904,26 +2904,24 @@ pub fn piercings_of(board: &Board) -> usize {
         if shape.kind.is_closed() || shape.points.is_empty() && shape.from == shape.to {
             continue;
         }
-        let own = [
-            shape.attach[0].map(|at| at.shape),
-            shape.attach[1].map(|at| at.shape),
-        ];
-        let mut previous = shape.from;
-        for vertex in shape
-            .points
-            .iter()
-            .copied()
-            .chain(std::iter::once(shape.to))
-        {
-            for (id, box_) in &closed {
-                if own.contains(&Some(*id)) {
-                    continue;
-                }
-                if crate::canvas::segment_crosses(previous, vertex, *box_) {
+        let mut vertices = Vec::with_capacity(shape.points.len() + 2);
+        vertices.push(shape.from);
+        vertices.extend(shape.points.iter().copied());
+        vertices.push(shape.to);
+        for (index, pair) in vertices.windows(2).enumerate() {
+            for (box_shape, bounds) in &closed {
+                if segment_pierces(
+                    shape,
+                    index,
+                    vertices.len() - 1,
+                    pair[0],
+                    pair[1],
+                    box_shape,
+                    *bounds,
+                ) {
                     pierced += 1;
                 }
             }
-            previous = vertex;
         }
     }
     pierced
@@ -2933,7 +2931,113 @@ pub fn piercings_of(board: &Board) -> usize {
 /// (`width / 2 + 1`), so an edge that ends on the outline would otherwise read as having entered the box.
 /// Entering from the ink's inner edge, plus a pixel of margin, is what "touch is not a piercing" means.
 fn inside_of(shape: &Shape, bounds: Rect) -> Rect {
-    bounds.grown(-(shape.width / 2.0 + 1.0))
+    // Two pixels of margin, not one: an attachment point sits on the ink's own centre line, and at an
+    // outline that is a sub-pixel either way, which is not an edge entering a box.
+    bounds.grown(-(shape.width / 2.0 + 2.0))
+}
+
+/// Whether the `index`th segment of `shape`'s stored route enters `box`.
+///
+/// An edge is allowed to start on the outline of one of its own two boxes and leave it, and to arrive at the
+/// other and stop: the segment at either end of the route is tested by where it *ends up*, not by whether it
+/// grazes the ink it starts on. Turning back into a box it belongs to is a piercing like any other, and that
+/// turn is the line the reader sees cut the node in two.
+fn segment_pierces(
+    shape: &Shape,
+    index: usize,
+    count: usize,
+    a: [f32; 2],
+    b: [f32; 2],
+    box_shape: &Shape,
+    bounds: Rect,
+) -> bool {
+    let bound = |end: usize| shape.attach[end].map(|at| at.shape) == Some(box_shape.id);
+    if index == 0 && bound(0) {
+        return inside_point(box_shape, bounds, b);
+    }
+    if index + 1 == count && bound(1) {
+        return inside_point(box_shape, bounds, a);
+    }
+    enters(box_shape, bounds, a, b)
+}
+
+/// Whether `p` lies inside the figure, which is what "the edge went in rather than out" asks.
+fn inside_point(shape: &Shape, bounds: Rect, p: [f32; 2]) -> bool {
+    let box_ = inside_of(shape, bounds);
+    if box_.w <= 0.0 || box_.h <= 0.0 {
+        return false;
+    }
+    let centre = box_.centre();
+    inside_figure(
+        shape,
+        [box_.w / 2.0, box_.h / 2.0],
+        [p[0] - centre[0], p[1] - centre[1]],
+    )
+}
+
+/// Whether `p` is inside the figure `shape` draws, given its centre and the inside half-extents.
+///
+/// The figure is what the renderer paints, not the box it fits in: a rounded corner is set in from the box
+/// and a circle is not a rectangle, so a box test called the last few pixels of every diagonal edge — and
+/// every edge into an ellipse's corner — a piercing.
+fn inside_figure(shape: &Shape, half: [f32; 2], p: [f32; 2]) -> bool {
+    if half[0] <= 0.0 || half[1] <= 0.0 {
+        return false;
+    }
+    let (u, v) = (p[0] / half[0], p[1] / half[1]);
+    match shape.kind {
+        ShapeKind::Circle => u * u + v * v < 1.0,
+        ShapeKind::Diamond => u.abs() + v.abs() < 1.0,
+        ShapeKind::Rect | ShapeKind::Image => match shape.roundness {
+            Some(kind) => {
+                // The distance to a rounded rectangle: outside the core it is the distance to its corner
+                // circle, inside it is the distance to the nearest side.
+                let radius = crate::canvas::rounded_rect_radius(
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 2.0 * half[0],
+                        h: 2.0 * half[1],
+                    },
+                    kind,
+                )
+                .min(half[0])
+                .min(half[1]);
+                let core = [half[0] - radius, half[1] - radius];
+                let (dx, dy) = (
+                    (p[0].abs() - core[0]).max(0.0),
+                    (p[1].abs() - core[1]).max(0.0),
+                );
+                (dx * dx + dy * dy).sqrt() - radius < 0.0
+            }
+            None => u.abs() < 1.0 && v.abs() < 1.0,
+        },
+        ShapeKind::Line | ShapeKind::Arrow => false,
+    }
+}
+
+/// Whether the segment `a`–`b` enters `shape`'s figure, walking it in short steps.
+///
+/// A segment-to-curve crossing would be the exact test; sampling is what keeps one rule for a rectangle, a
+/// rounded rectangle, an ellipse and a diamond, and three pixels is finer than the ink either draws.
+fn enters(shape: &Shape, bounds: Rect, a: [f32; 2], b: [f32; 2]) -> bool {
+    let box_ = inside_of(shape, bounds);
+    if box_.w <= 0.0 || box_.h <= 0.0 {
+        return false;
+    }
+    let centre = box_.centre();
+    let half = [box_.w / 2.0, box_.h / 2.0];
+    let run = [b[0] - a[0], b[1] - a[1]];
+    let length = (run[0] * run[0] + run[1] * run[1]).sqrt();
+    let steps = (length / 3.0).clamp(1.0, 400.0) as usize;
+    for step in 0..=steps {
+        let t = step as f32 / steps as f32;
+        let p = [a[0] + run[0] * t - centre[0], a[1] + run[1] * t - centre[1]];
+        if inside_figure(shape, half, p) {
+            return true;
+        }
+    }
+    false
 }
 
 /// How far a bent edge steps aside, as a fraction of the segment it is bending. The detour also has to clear
@@ -3020,30 +3124,30 @@ fn first_piercing(board: &Board) -> Option<(usize, Rect)> {
         if shape.kind.is_closed() {
             continue;
         }
-        let own = [
-            shape.attach[0].map(|at| at.shape),
-            shape.attach[1].map(|at| at.shape),
-        ];
-        let mut previous = shape.from;
-        for vertex in shape
-            .points
-            .iter()
-            .copied()
-            .chain(std::iter::once(shape.to))
-        {
+        let mut vertices = Vec::with_capacity(shape.points.len() + 2);
+        vertices.push(shape.from);
+        vertices.extend(shape.points.iter().copied());
+        vertices.push(shape.to);
+        for (step, pair) in vertices.windows(2).enumerate() {
             for (other, other_shape) in board.shapes.iter().enumerate() {
-                if !other_shape.kind.is_closed() || own.contains(&Some(other_shape.id)) {
+                if !other_shape.kind.is_closed() {
                     continue;
                 }
                 let Some(bounds) = item_bounds(board, ItemId::Shape(other)) else {
                     continue;
                 };
-                let inside = inside_of(other_shape, bounds);
-                if crate::canvas::segment_crosses(previous, vertex, inside) {
-                    return Some((index, inside));
+                if segment_pierces(
+                    shape,
+                    step,
+                    vertices.len() - 1,
+                    pair[0],
+                    pair[1],
+                    other_shape,
+                    bounds,
+                ) {
+                    return Some((index, inside_of(other_shape, bounds)));
                 }
             }
-            previous = vertex;
         }
     }
     None
@@ -4536,6 +4640,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An edge that leaves its parent's bottom, runs back up through the parent and only then goes on to its
+    /// child is drawn through the box it belongs to. The skip for an edge's own two endpoints hid that, so a
+    /// layout could score clean while the ink cut its own node in two.
+    #[test]
+    fn an_edge_through_its_own_parent_box_is_a_piercing() {
+        let mut board = Board::default();
+        board.shapes.push(boxed(1, 0.0, 0.0, 100.0, 60.0));
+        board.shapes.push(boxed(2, 200.0, 200.0, 100.0, 60.0));
+        board
+            .shapes
+            .push(edge(3, 1, 2, [50.0, 60.0], [250.0, 200.0], &[[50.0, 10.0]]));
+        board.sync_connectors();
+        assert!(
+            piercings_of(&board) > 0,
+            "a route through the edge's own parent was not counted"
+        );
     }
 
     /// When the choice still leaves an edge cutting a box, one waypoint to the side is enough to clear it —
