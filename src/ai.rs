@@ -3058,86 +3058,245 @@ fn enters(shape: &Shape, bounds: Rect, a: [f32; 2], b: [f32; 2]) -> bool {
     false
 }
 
-/// How far a bent edge steps aside, as a fraction of the segment it is bending. The detour also has to clear
+/// How far a bent edge steps aside, as a fraction of the chord it is bending. The detour also has to clear
 /// the box it goes around, so this is a floor, not the whole rule.
 const BEND_FRACTION: f32 = 0.12;
-/// Bends allowed per board: enough for the column an edge cuts across, small enough that a shape no bend can
-/// clear does not turn into a loop of waypoints.
-const BEND_BUDGET: usize = 3;
+/// The pitch the arc samples are laid down at: fine enough that a straight-polyline connector draws as a
+/// curve, and sparse enough that the stored route is not a cloud of points.
+const BEND_PITCH: f32 = 6.0;
 
-/// The board after bending the first edge that still enters a box around it: two waypoints, one where the box
-/// begins along the edge and one where it ends, both clear of its farthest corner. One edge per pass, up to
-/// [`BEND_BUDGET`], and the count returned is edges. The rule itself is a preference across layouts; this is
-/// the repair for the case where every layout on the list cuts through something, and it is a heuristic — a
-/// box wedged so tight that the detour would have to leave the map is left as it is.
+/// The board after bending every edge that still enters a box around it, once per offending edge and box.
+///
+/// Each detour keeps the two waypoints — one where the box begins along the edge, one where it ends, both
+/// clear of its farthest corner — and samples a smooth curve through them: the edge leaves the straight run
+/// tangentially, arcs out to the offset line, crosses over the box, and arcs back tangentially. No corner of
+/// the detour is a right angle. There is no fixed budget of bends; the count returned is bends made. A board
+/// whose geometry cannot be cleared stops rather than looping.
 pub fn bend_clear(board: &mut Board) -> usize {
     let mut bent = 0;
-    for _ in 0..BEND_BUDGET {
-        let Some((index, box_)) = first_piercing(board) else {
-            return bent;
+    let guard = board.shapes.len().saturating_mul(8).max(32);
+    for _ in 0..guard {
+        let Some((index, box_index, bounds, start, end)) = first_piercing(board) else {
+            break;
         };
-        let shape = &mut board.shapes[index];
-        let mut vertices: Vec<[f32; 2]> = Vec::with_capacity(shape.points.len() + 2);
-        vertices.push(shape.from);
-        vertices.extend(shape.points.iter().copied());
-        vertices.push(shape.to);
-        let Some(at) = vertices
-            .windows(2)
-            .position(|pair| crate::canvas::segment_crosses(pair[0], pair[1], box_))
-        else {
-            // The box list and the stored geometry disagree; stop rather than loop.
-            return bent;
+        let box_shape = board.shapes[box_index].clone();
+        let Some(points) = bent_route(&board.shapes[index], &box_shape, bounds, start, end) else {
+            break;
         };
-        let (a, b) = (vertices[at], vertices[at + 1]);
-        let run = [b[0] - a[0], b[1] - a[1]];
-        let length = (run[0] * run[0] + run[1] * run[1]).sqrt().max(1.0);
-        let along = [run[0] / length, run[1] / length];
-        let normal = [-along[1], along[0]];
-        let project = |p: [f32; 2], axis: [f32; 2]| axis[0] * p[0] + axis[1] * p[1];
-        let corners = [
-            [box_.x, box_.y],
-            [box_.x + box_.w, box_.y],
-            [box_.x, box_.y + box_.h],
-            [box_.x + box_.w, box_.y + box_.h],
-        ];
-        // Which side of the segment's line the box is on, and how far its far edge stands from that line: the
-        // waypoint has to clear the box, not merely the segment's own midpoint, or the flanks graze a corner.
-        let centre = box_.centre();
-        let side = if project([centre[0] - a[0], centre[1] - a[1]], normal) > 0.0 {
-            -1.0
-        } else {
-            1.0
-        };
-        let mut reach = 0.0f32;
-        let (mut first, mut last) = (f32::INFINITY, f32::NEG_INFINITY);
-        for corner in corners {
-            let offset = project([corner[0] - a[0], corner[1] - a[1]], normal);
-            reach = reach.max(offset * side);
-            let t = project([corner[0] - a[0], corner[1] - a[1]], along).clamp(0.0, length);
-            first = first.min(t);
-            last = last.max(t);
-        }
-        // Two waypoints, one where the box begins and one where it ends: the middle of the detour is then
-        // parallel to the edge it replaces and stands clear of the box, and neither flank touches a corner.
-        let offset = reach.max(BEND_FRACTION * length).max(6.0) + 2.0;
-        for (order, step) in [first, last].into_iter().enumerate() {
-            let vertex = [
-                a[0] + along[0] * step + normal[0] * offset * side,
-                a[1] + along[1] * step + normal[1] * offset * side,
-            ];
-            let shape = &mut board.shapes[index];
-            shape.points.insert(at + order, vertex);
-            board.sync_connectors();
-        }
-        // One edge, whatever number of waypoints the detour took.
+        board.shapes[index].points = points;
+        board.sync_connectors();
         bent += 1;
-        continue;
     }
     bent
 }
 
-/// The first edge segment that enters a box it does not belong to, with the box it enters.
-fn first_piercing(board: &Board) -> Option<(usize, Rect)> {
+/// The replacement interior points for the stretch of `shape` from `start` to `end` that pierces
+/// `box_shape` (its measured `bounds`), or `None` when no arc clears it.
+///
+/// `start` and `end` are segment indices: the anchors are `vertices[start]` and `vertices[end + 1]`, and the
+/// interior vertices between them are replaced. Two waypoints at the box's along extents, offset clear of it,
+/// anchor the arc; the points are sampled from tangent-eased transitions so both a round and a straight
+/// connector draw the same curve.
+fn bent_route(
+    shape: &Shape,
+    box_shape: &Shape,
+    bounds: Rect,
+    start: usize,
+    end: usize,
+) -> Option<Vec<[f32; 2]>> {
+    if end < start {
+        return None;
+    }
+    let mut vertices = Vec::with_capacity(shape.points.len() + 2);
+    vertices.push(shape.from);
+    vertices.extend(shape.points.iter().copied());
+    vertices.push(shape.to);
+    if end + 1 >= vertices.len() {
+        return None;
+    }
+    let a0 = vertices[start];
+    let b0 = vertices[end + 1];
+    let chord = [b0[0] - a0[0], b0[1] - a0[1]];
+    let span = (chord[0] * chord[0] + chord[1] * chord[1]).sqrt();
+    if span < 1.0 {
+        return None;
+    }
+    let along = [chord[0] / span, chord[1] / span];
+    let normal = [-along[1], along[0]];
+    let project = |p: [f32; 2], q: [f32; 2], axis: [f32; 2]| {
+        (p[0] - q[0]) * axis[0] + (p[1] - q[1]) * axis[1]
+    };
+    let box_ = inside_of(box_shape, bounds);
+    let corners = [
+        [box_.x, box_.y],
+        [box_.x + box_.w, box_.y],
+        [box_.x, box_.y + box_.h],
+        [box_.x + box_.w, box_.y + box_.h],
+    ];
+    let centre = box_.centre();
+    let side = if project(centre, a0, normal) > 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let mut u_min = f32::INFINITY;
+    let mut u_max = f32::NEG_INFINITY;
+    let mut reach = 0.0f32;
+    for corner in corners {
+        let u = project(corner, a0, along);
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        reach = reach.max(project(corner, a0, normal) * side);
+    }
+    let reach = reach.max(0.0);
+    let base_offset = reach.max(BEND_FRACTION * span).max(6.0) + 2.0;
+
+    // Extend the replaced stretch onto the collinear samples before and after the crossing when they are
+    // there, to give the arc room to leave the straight run without a corner: two pitches each side, or
+    // the offset's own length when it is longer.
+    let lead = base_offset.clamp(BEND_PITCH * 2.0, 120.0);
+    let mut p = start;
+    while p > 0 {
+        let previous = vertices[p - 1];
+        let current = vertices[p];
+        let step = [current[0] - previous[0], current[1] - previous[1]];
+        let len = (step[0] * step[0] + step[1] * step[1]).sqrt();
+        if len < f32::EPSILON
+            || (step[0] * along[0] + step[1] * along[1]) / len < 0.97
+            || project(previous, a0, normal).abs() > 1.0
+        {
+            break;
+        }
+        p -= 1;
+        if u_min - project(vertices[p], a0, along) >= lead {
+            break;
+        }
+    }
+    let mut q = end + 1;
+    while q + 1 < vertices.len() {
+        let current = vertices[q];
+        let next = vertices[q + 1];
+        let step = [next[0] - current[0], next[1] - current[1]];
+        let len = (step[0] * step[0] + step[1] * step[1]).sqrt();
+        if len < f32::EPSILON
+            || (step[0] * along[0] + step[1] * along[1]) / len < 0.97
+            || project(next, a0, normal).abs() > 1.0
+        {
+            break;
+        }
+        q += 1;
+        if project(vertices[q], a0, along) - u_max >= lead {
+            break;
+        }
+    }
+
+    let start_u = project(vertices[p], a0, along);
+    let end_u = project(vertices[q], a0, along);
+    let total = end_u - start_u;
+    if total < 1.0 {
+        return None;
+    }
+    let start_v = project(vertices[p], a0, normal) * side;
+    let end_v = project(vertices[q], a0, normal) * side;
+    // A box behind the first anchor clamps its begin to the anchor itself; the curve then rises almost
+    // vertically at the anchor — still an eased arc, never a right angle, and the clearance check below
+    // decides whether it clears.
+    let first_u = (u_min - start_u).clamp(0.0, total);
+    let last_u = (u_max - start_u).clamp(first_u, total);
+
+    let mut generated = Vec::new();
+    let push = |point: [f32; 2], generated: &mut Vec<[f32; 2]>, last: &mut [f32; 2]| {
+        let gap = ((point[0] - last[0]).powi(2) + (point[1] - last[1]).powi(2)).sqrt();
+        if gap > 0.5 {
+            generated.push(point);
+            *last = point;
+        }
+    };
+    let mut offset = base_offset;
+    for _attempt in 0..4 {
+        generated.clear();
+        let mut last = vertices[p];
+        // Tangent-eased rise from the straight run to the first waypoint, then the flat top to the second,
+        // then the eased fall back to the run; every join is tangent, so no corner is right-angled.
+        let rise = (first_u * first_u + (offset - start_v) * (offset - start_v)).sqrt();
+        let steps = (rise / BEND_PITCH).ceil().clamp(6.0, 32.0) as usize;
+        for step in 1..=steps {
+            let t = step as f32 / steps as f32;
+            let u = first_u * t;
+            let ease = t * t * (3.0 - 2.0 * t);
+            let v = start_v + (offset - start_v) * ease;
+            push(
+                [
+                    vertices[p][0] + along[0] * u + normal[0] * side * v,
+                    vertices[p][1] + along[1] * u + normal[1] * side * v,
+                ],
+                &mut generated,
+                &mut last,
+            );
+        }
+        let top = (last_u - first_u).abs();
+        let top_steps = (top / BEND_PITCH).ceil().clamp(1.0, 16.0) as usize;
+        for step in 1..=top_steps {
+            let t = step as f32 / top_steps as f32;
+            let u = first_u + (last_u - first_u) * t;
+            push(
+                [
+                    vertices[p][0] + along[0] * u + normal[0] * side * offset,
+                    vertices[p][1] + along[1] * u + normal[1] * side * offset,
+                ],
+                &mut generated,
+                &mut last,
+            );
+        }
+        let fall =
+            ((total - last_u) * (total - last_u) + (end_v - offset) * (end_v - offset)).sqrt();
+        let fall_steps = (fall / BEND_PITCH).ceil().clamp(6.0, 32.0) as usize;
+        for step in 1..fall_steps {
+            let t = step as f32 / fall_steps as f32;
+            let u = last_u + (total - last_u) * t;
+            let ease = t * t * (3.0 - 2.0 * t);
+            let v = offset + (end_v - offset) * ease;
+            push(
+                [
+                    vertices[p][0] + along[0] * u + normal[0] * side * v,
+                    vertices[p][1] + along[1] * u + normal[1] * side * v,
+                ],
+                &mut generated,
+                &mut last,
+            );
+        }
+        let mut points = shape.points.clone();
+        let drain_end = q.saturating_sub(1).min(points.len());
+        if p < drain_end {
+            points.drain(p..drain_end);
+        }
+        points.splice(p..p, generated.iter().copied());
+        let mut check = Vec::with_capacity(points.len() + 2);
+        check.push(shape.from);
+        check.extend(points.iter().copied());
+        check.push(shape.to);
+        let clears = !(0..check.len().saturating_sub(1)).any(|index| {
+            segment_pierces(
+                shape,
+                index,
+                check.len() - 1,
+                check[index],
+                check[index + 1],
+                box_shape,
+                bounds,
+            )
+        });
+        if clears {
+            return Some(points);
+        }
+        offset *= 1.5;
+    }
+    None
+}
+
+/// The first edge segment that enters a box it does not belong to, with the box it enters and the run of
+/// consecutive segments the edge spends in it: `(edge, box, bounds, first_segment, last_segment)`.
+fn first_piercing(board: &Board) -> Option<(usize, usize, Rect, usize, usize)> {
     for (index, shape) in board.shapes.iter().enumerate() {
         if shape.kind.is_closed() {
             continue;
@@ -3146,7 +3305,8 @@ fn first_piercing(board: &Board) -> Option<(usize, Rect)> {
         vertices.push(shape.from);
         vertices.extend(shape.points.iter().copied());
         vertices.push(shape.to);
-        for (step, pair) in vertices.windows(2).enumerate() {
+        for step in 0..vertices.len().saturating_sub(1) {
+            let (a, b) = (vertices[step], vertices[step + 1]);
             for (other, other_shape) in board.shapes.iter().enumerate() {
                 if !other_shape.kind.is_closed() {
                     continue;
@@ -3154,16 +3314,22 @@ fn first_piercing(board: &Board) -> Option<(usize, Rect)> {
                 let Some(bounds) = item_bounds(board, ItemId::Shape(other)) else {
                     continue;
                 };
-                if segment_pierces(
-                    shape,
-                    step,
-                    vertices.len() - 1,
-                    pair[0],
-                    pair[1],
-                    other_shape,
-                    bounds,
-                ) {
-                    return Some((index, inside_of(other_shape, bounds)));
+                if segment_pierces(shape, step, vertices.len() - 1, a, b, other_shape, bounds) {
+                    let mut end = step;
+                    while end + 2 < vertices.len()
+                        && segment_pierces(
+                            shape,
+                            end + 1,
+                            vertices.len() - 1,
+                            vertices[end + 1],
+                            vertices[end + 2],
+                            other_shape,
+                            bounds,
+                        )
+                    {
+                        end += 1;
+                    }
+                    return Some((index, other, bounds, step, end));
                 }
             }
         }
@@ -4678,8 +4844,22 @@ mod tests {
         );
     }
 
-    /// When the choice still leaves an edge cutting a box, one waypoint to the side is enough to clear it —
-    /// the repair behind the rule, using the same offset `space` gives a bent connector.
+    /// The largest turn between consecutive segments of a polyline. A right-angled detour turns hardest at
+    /// its corners — 90° for a step out and back — while an arc stays well under 45°.
+    fn worst_turn(vertices: &[[f32; 2]]) -> f32 {
+        vertices
+            .windows(3)
+            .map(|pair| {
+                let a = [pair[1][0] - pair[0][0], pair[1][1] - pair[0][1]];
+                let b = [pair[2][0] - pair[1][0], pair[2][1] - pair[1][1]];
+                let la = (a[0] * a[0] + a[1] * a[1]).sqrt();
+                let lb = (b[0] * b[0] + b[1] * b[1]).sqrt();
+                let cos = ((a[0] * b[0] + a[1] * b[1]) / (la * lb)).clamp(-1.0, 1.0);
+                cos.acos().to_degrees()
+            })
+            .fold(0.0f32, f32::max)
+    }
+
     #[test]
     fn an_edge_left_cutting_through_a_box_is_bent_around_it() {
         let mut board = Board::default();
@@ -4689,18 +4869,68 @@ mod tests {
             .push(edge(2, 98, 99, [0.0, 0.0], [100.0, 0.0], &[]));
         assert_eq!(piercings_of(&board), 1);
         assert_eq!(bend_clear(&mut board), 1, "one edge was bent");
+        let shape = &board.shapes[1];
         assert_eq!(
             piercings_of(&board),
             0,
             "the bent edge leaves the box alone: {:?}",
-            board.shapes[1].points
+            shape.points
         );
-        assert_eq!(
-            board.shapes[1].points.len(),
-            2,
-            "a detour is two corners — in where the box starts, out where it ends: {:?}",
-            board.shapes[1].points
+        assert!(
+            shape.points.len() > 2,
+            "the detour is a sampled arc, not two right-angled corners: {:?}",
+            shape.points
         );
+        let mut vertices = vec![shape.from];
+        vertices.extend(shape.points.iter().copied());
+        vertices.push(shape.to);
+        let turn = worst_turn(&vertices);
+        assert!(
+            turn < 45.0,
+            "the detour turns {turn:.1}° at its hardest corner — a step, not an arc: {:?}",
+            shape.points
+        );
+    }
+
+    /// A straight run of the connector sampled every ten pixels is still bent as one arc across the box,
+    /// not a right-angled step per crossing segment.
+    #[test]
+    fn a_bent_edge_crosses_a_sampled_straight_run_as_one_arc() {
+        let mut board = Board::default();
+        board.shapes.push(boxed(1, 40.0, -20.0, 20.0, 40.0));
+        let bends: Vec<[f32; 2]> = (1..10).map(|i| [i as f32 * 10.0, 0.0]).collect();
+        board
+            .shapes
+            .push(edge(2, 98, 99, [0.0, 0.0], [100.0, 0.0], &bends));
+        assert!(piercings_of(&board) > 0);
+        assert_eq!(bend_clear(&mut board), 1, "the run is bent once");
+        assert_eq!(piercings_of(&board), 0);
+        let shape = &board.shapes[1];
+        let mut vertices = vec![shape.from];
+        vertices.extend(shape.points.iter().copied());
+        vertices.push(shape.to);
+        let turn = worst_turn(&vertices);
+        assert!(
+            turn < 45.0,
+            "the detour turns {turn:.1}° at its hardest corner: {:?}",
+            shape.points
+        );
+    }
+
+    /// No budget of three: every edge that still cuts through a box is carried around it.
+    #[test]
+    fn every_edge_cutting_a_box_is_bent_not_just_three() {
+        let mut board = Board::default();
+        for i in 0..5u64 {
+            let y = i as f32 * 60.0;
+            board.shapes.push(boxed(10 + i, 40.0, y - 20.0, 20.0, 40.0));
+            board
+                .shapes
+                .push(edge(20 + i, 98 + i, 99 + i, [0.0, y], [100.0, y], &[]));
+        }
+        assert_eq!(piercings_of(&board), 5);
+        assert_eq!(bend_clear(&mut board), 5, "every edge was bent");
+        assert_eq!(piercings_of(&board), 0);
     }
 
     /// The two rankings are not interchangeable: a clean reading beats a wide one, and the price decides only

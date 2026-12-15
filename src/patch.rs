@@ -456,6 +456,32 @@ pub fn land(board: &mut Board, patch: &Patch) -> (Option<Rect>, Vec<u64>) {
         remap.push((add.id, id));
         ids.push(id);
     }
+    // The connectors follow what moved and what was added; one that now cuts through a closed shape is
+    // bent around it on the same arc a new diagram's edge gets.
+    if let Some(synced) = board.sync_connectors() {
+        damage = Some(damage.map_or(synced, |held| held.union(synced)));
+    }
+    let before_points: Vec<Vec<[f32; 2]>> = board
+        .shapes
+        .iter()
+        .map(|shape| shape.points.clone())
+        .collect();
+    let before_bounds: Vec<Option<Rect>> = (0..board.shapes.len())
+        .map(|index| crate::canvas::item_bounds(board, ItemId::Shape(index)))
+        .collect();
+    if crate::ai::bend_clear(board) > 0 {
+        for (index, shape) in board.shapes.iter().enumerate() {
+            if before_points.get(index) == Some(&shape.points) {
+                continue;
+            }
+            if let Some(old) = before_bounds[index] {
+                damage = Some(damage.map_or(old, |held| held.union(old)));
+            }
+            if let Some(new) = crate::canvas::item_bounds(board, ItemId::Shape(index)) {
+                damage = Some(damage.map_or(new, |held| held.union(new)));
+            }
+        }
+    }
     (damage, ids)
 }
 

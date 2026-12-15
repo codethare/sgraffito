@@ -431,3 +431,110 @@ fn a_reply_that_adds_a_node_lands_it_on_the_board() {
     );
     assert_eq!(edge.attach[1].map(|attachment| attachment.shape), Some(id));
 }
+
+#[test]
+fn a_landed_patch_bends_a_connector_around_a_box_it_now_cuts_through() {
+    let mut board = board(vec![
+        shape(1, ShapeKind::Rect, [0.0, 0.0], [80.0, 60.0]),
+        shape(2, ShapeKind::Rect, [200.0, 0.0], [280.0, 60.0]),
+        shape(3, ShapeKind::Rect, [100.0, 100.0], [160.0, 160.0]),
+        {
+            let mut line = shape(4, ShapeKind::Line, [80.0, 30.0], [200.0, 30.0]);
+            line.attach = [
+                Some(Attachment {
+                    shape: 1,
+                    at: [1.0, 0.0],
+                }),
+                Some(Attachment {
+                    shape: 2,
+                    at: [-1.0, 0.0],
+                }),
+            ];
+            line
+        },
+    ]);
+    assert_eq!(sgraffito::ai::piercings_of(&board), 0);
+    let patch = Patch {
+        moves: vec![(1, [0.0, 100.0]), (2, [0.0, 100.0])],
+        ..Default::default()
+    };
+    let (preview, skip) = sgraffito::patch::preview(&board, &patch);
+    assert!(
+        preview.shapes.iter().any(|s| s.id == 4),
+        "the bent connector is in the preview"
+    );
+    assert!(
+        skip.contains(&ItemId::Shape(3)),
+        "the committed connector is left out of the raster: {skip:?}"
+    );
+    let (_damage, _added) = sgraffito::patch::land(&mut board, &patch);
+    assert_eq!(
+        sgraffito::ai::piercings_of(&board),
+        0,
+        "the landed connector is bent clear"
+    );
+    let line = board
+        .shapes
+        .iter()
+        .find(|s| s.id == 4)
+        .expect("the connector");
+    assert!(
+        line.points.len() > 2,
+        "the connector detours in a sampled arc: {:?}",
+        line.points
+    );
+}
+
+#[test]
+fn a_patch_bend_is_an_arc_not_right_angles() {
+    let mut board = board(vec![
+        shape(1, ShapeKind::Rect, [0.0, 0.0], [80.0, 60.0]),
+        shape(2, ShapeKind::Rect, [200.0, 0.0], [280.0, 60.0]),
+        shape(3, ShapeKind::Rect, [100.0, 100.0], [160.0, 160.0]),
+        {
+            let mut line = shape(4, ShapeKind::Line, [80.0, 30.0], [200.0, 30.0]);
+            line.attach = [
+                Some(Attachment {
+                    shape: 1,
+                    at: [1.0, 0.0],
+                }),
+                Some(Attachment {
+                    shape: 2,
+                    at: [-1.0, 0.0],
+                }),
+            ];
+            line
+        },
+    ]);
+    let patch = Patch {
+        moves: vec![(1, [0.0, 100.0]), (2, [0.0, 100.0])],
+        ..Default::default()
+    };
+    let _ = sgraffito::patch::land(&mut board, &patch);
+    let line = board
+        .shapes
+        .iter()
+        .find(|s| s.id == 4)
+        .expect("the connector");
+    let mut vertices = vec![line.from];
+    vertices.extend(line.points.iter().copied());
+    vertices.push(line.to);
+    let turn = vertices
+        .windows(3)
+        .map(|pair| {
+            let a = [pair[1][0] - pair[0][0], pair[1][1] - pair[0][1]];
+            let b = [pair[2][0] - pair[1][0], pair[2][1] - pair[1][1]];
+            let la = (a[0] * a[0] + a[1] * a[1]).sqrt();
+            let lb = (b[0] * b[0] + b[1] * b[1]).sqrt();
+            ((a[0] * b[0] + a[1] * b[1]) / (la * lb))
+                .clamp(-1.0, 1.0)
+                .acos()
+                .to_degrees()
+        })
+        .fold(0.0f32, f32::max);
+    assert!(
+        turn < 45.0,
+        "the detour turns {turn:.1}° at its hardest corner: {:?}",
+        line.points
+    );
+}
