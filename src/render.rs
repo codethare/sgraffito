@@ -3411,8 +3411,8 @@ impl Renderer {
                             square_local.x + square_local.w / 2.0 < capsule.x + capsule.w / 2.0;
                         let width = (capsule.w - clear).max(0.0);
                         // The `more` block's drawer list is one more line in the same pill, not a second
-                        // surface beside it: the pill is tall enough to hold both, with a pixel of room
-                        // under the second line for its descenders.
+                        // surface beside it: the pill is tall enough to hold both, one label gap apart, with
+                        // room under the second line for its descenders.
                         let height = CARD_HINT_H + if legend.is_some() { line + 4.0 } else { 0.0 };
                         // A two-line pill is taller than the block's own band, so it is centred on the
                         // block rather than clamped to it: the legend would otherwise hang out of the pill.
@@ -3649,7 +3649,9 @@ impl Renderer {
                             } else {
                                 pill.x + TOOLBAR_LABEL_PAD
                             };
-                            (at_x, pill.y, pill.h)
+                            // The word keeps its own 24 pt band at the top of the pill: centring it in a
+                            // two-line pill put it halfway down and closed the gap to the legend.
+                            (at_x, pill.y, CARD_HINT_H)
                         }
                         None => (
                             label_origin(position, capsule, bare, text_width),
