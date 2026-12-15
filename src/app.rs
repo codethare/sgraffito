@@ -2734,6 +2734,23 @@ impl App {
             preferred,
             &mut |text, size, wrap| renderer.measure_text(text, size, wrap),
         );
+        // A reply whose every reading crosses its own lines is not drawn (ADR 0010): the refusal goes in the
+        // transcript, and nothing is committed. A reply still streaming may yet grow into a clean one, so the
+        // refusal waits for it to finish.
+        let choice = match choice {
+            Ok(choice) => choice,
+            Err(why) => {
+                if !streaming {
+                    let session = self.ai.session_mut();
+                    session.error = Some(why.clone());
+                    session.preview = None;
+                    self.refresh_ai();
+                    self.dirty = true;
+                    log(&format!("ai: refused - {why}"));
+                }
+                return;
+            }
+        };
         if !streaming {
             log(&format!(
                 "ai: {:?} at ({:.0}, {:.0}), {} wide, {} crossing(s), {} pierced, {} bent, {} covered",

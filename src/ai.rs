@@ -2683,14 +2683,12 @@ pub fn place_at(
 pub const MAP_GAP: f32 = 32.0;
 /// The canvas x a map keeps clear of the screen's left edge, so an answer is never pushed out of sight.
 pub const MAP_MARGIN: f32 = 24.0;
-/// What one crossed pair of edges costs, in canvas units of width: about a node.
-pub const CROSSING_COST: f32 = 180.0;
-/// What covering a unit of the board's width in something already drawn costs. More than being wide, so
-/// a narrow arrangement that fits beats a wide one that does not.
-pub const OVERLAP_COST: f32 = 2.0;
+/// What covering a unit of the board's width in something already drawn costs. Ten times a unit, so with a
+/// free place anywhere in reach the free place wins, and a board with no room left still gets a reading.
+pub const OVERLAP_COST: f32 = 20.0;
 
-/// What an arrangement costs, all three terms in canvas units so they add up: how wide it comes out, the
-/// edges that cross, and the board's own content it would still cover once it has found its place.
+/// What an arrangement costs, in canvas units so the terms add up: how wide it comes out, and the board's own
+/// content it would still cover once it has found its place. Crossings are not a price — see [`Fit`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cost {
     pub width: f32,
@@ -2701,24 +2699,26 @@ pub struct Cost {
 
 impl Cost {
     pub fn score(&self) -> f32 {
-        self.width + self.crossings as f32 * CROSSING_COST + self.covered * OVERLAP_COST
+        self.width + self.covered * OVERLAP_COST
     }
 }
 
-/// A candidate arrangement and whether it keeps the rule that an edge never enters a shape it does not
-/// belong to. `pierced` is a count of violations, not a price: a layout that draws one edge through one box
-/// loses to any layout that does not, however wide, so the two are compared in that order and never added.
+/// A candidate arrangement and whether it keeps the drawing's rules. `pierced` and `crossings` are counts of
+/// violations, not prices: a layout that draws one edge through one box, or one edge across another, loses to
+/// any layout that does not, however wide. A rule that can be bought is not a rule (ADR 0010).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fit {
     pub pierced: usize,
+    pub crossings: usize,
     pub cost: Cost,
 }
 
 impl Fit {
-    /// Lexicographic: no piercing beats a beautiful layout that has one. `Score` is the tie-break among
-    /// equally clean readings, which is exactly where width, crossings and coverage belong.
-    pub fn rank(&self) -> (usize, f32) {
-        (self.pierced, self.cost.score())
+    /// Lexicographic: clean beats beautiful, and a reading that crosses nothing beats one that crosses once.
+    /// `Cost` is the tie-break among readings that are already clean, which is where width and coverage
+    /// belong.
+    pub fn rank(&self) -> (usize, usize, f32) {
+        (self.pierced, self.crossings, self.cost.score())
     }
 }
 
@@ -2793,8 +2793,8 @@ pub fn choose_layout(
     limit: f32,
     preferred: Option<[f32; 2]>,
     measure: &mut TextMeasure<'_>,
-) -> Choice {
-    let mut best: Option<((usize, f32), Choice)> = None;
+) -> Result<Choice, String> {
+    let mut best: Option<(Fit, Choice)> = None;
     for kind in layout_kinds(preference, hint, tree) {
         let board = layout_mindmap(kind, tree, anchor, room, color, measure);
         let board = match seed {
@@ -2812,12 +2812,15 @@ pub fn choose_layout(
         };
         let fit = Fit {
             pierced: piercings_of(&board),
+            crossings: cost.crossings,
             cost,
         };
-        let rank = fit.rank();
-        if best.as_ref().is_none_or(|(best, _)| rank < *best) {
+        if best
+            .as_ref()
+            .is_none_or(|(held, _)| fit.rank() < held.rank())
+        {
             best = Some((
-                rank,
+                fit,
                 Choice {
                     board,
                     kind,
@@ -2830,17 +2833,18 @@ pub fn choose_layout(
             ));
         }
     }
-    if let Some((_, mut choice)) = best {
-        // The rule is a preference across layouts and a repair after the choice: a reading that keeps every
-        // edge out of every box wins, and when none of them does, the edge that still cuts through one is
-        // bent around it rather than left to be read as part of the node.
+    if let Some((fit, mut choice)) = best {
+        drawable(&fit)?;
+        // A piercing is repaired instead: a reading that keeps every edge out of every box wins, and when
+        // none of them does, the edge that still cuts through one is bent around it rather than left to be
+        // read as part of the node.
         choice.bent = bend_clear(&mut choice.board);
-        return choice;
+        return Ok(choice);
     }
     // A tree with nothing in it: no arrangement has a box to cost, and an empty one is still an answer.
     let kind = fit_kind(preference.unwrap_or_else(|| inferred_kind(tree)), tree);
     let board = layout_mindmap(kind, tree, anchor, room, color, measure);
-    Choice {
+    Ok(Choice {
         board,
         kind,
         cost: Cost {
@@ -2851,7 +2855,21 @@ pub fn choose_layout(
         place: None,
         pierced: 0,
         bent: 0,
+    })
+}
+
+/// Whether a reading may be drawn at all: one that crosses its own lines is refused rather than drawn, and
+/// the least tangled reading is not a substitute — a map the reader has to unravel is what the report was
+/// about (ADR 0010).
+fn drawable(fit: &Fit) -> Result<(), String> {
+    if fit.crossings == 0 {
+        return Ok(());
     }
+    Err(format!(
+        "this map is too dense to draw without crossing its own lines ({} in the cleanest reading): \
+         ask for fewer nodes",
+        fit.crossings
+    ))
 }
 
 /// The edges that cross each other. Two edges that share a node meet there by design; any other pair that
@@ -4691,6 +4709,7 @@ mod tests {
     fn a_clean_reading_outranks_a_piercing_one_however_wide() {
         let clean = Fit {
             pierced: 0,
+            crossings: 0,
             cost: Cost {
                 width: 900.0,
                 crossings: 0,
@@ -4699,6 +4718,7 @@ mod tests {
         };
         let pierced = Fit {
             pierced: 1,
+            crossings: 0,
             cost: Cost {
                 width: 10.0,
                 crossings: 0,
@@ -4708,12 +4728,75 @@ mod tests {
         assert!(clean.rank() < pierced.rank(), "one pierced edge loses");
         let tighter = Fit {
             pierced: 0,
+            crossings: 0,
             cost: Cost {
                 width: 100.0,
                 ..clean.cost
             },
         };
         assert!(tighter.rank() < clean.rank(), "then the width decides");
+    }
+
+    /// A crossing is not a price: a crossed reading loses to a clean one however much narrower it is, which is
+    /// the difference between a rule and a rate (ADR 0010).
+    #[test]
+    fn a_crossed_reading_loses_to_a_clean_wide_one() {
+        let clean = Fit {
+            pierced: 0,
+            crossings: 0,
+            cost: Cost {
+                width: 900.0,
+                crossings: 0,
+                covered: 0.0,
+            },
+        };
+        let crossed = Fit {
+            pierced: 0,
+            crossings: 1,
+            cost: Cost {
+                width: 100.0,
+                crossings: 1,
+                covered: 0.0,
+            },
+        };
+        assert!(clean.rank() < crossed.rank(), "a crossing was bought");
+    }
+
+    /// When the cleanest reading still crosses, the answer is refused with the count rather than drawn.
+    #[test]
+    fn a_reading_that_cannot_be_clean_is_refused() {
+        let crossed = Fit {
+            pierced: 0,
+            crossings: 3,
+            cost: Cost {
+                width: 400.0,
+                crossings: 3,
+                covered: 0.0,
+            },
+        };
+        let why = drawable(&crossed).unwrap_err();
+        assert!(why.contains('3'), "the count is not in the refusal: {why}");
+        assert!(why.contains("fewer nodes"), "it says what to do: {why}");
+        let clean = Fit {
+            crossings: 0,
+            ..crossed
+        };
+        assert!(drawable(&clean).is_ok());
+    }
+
+    /// Covering the board costs ten times a width unit, so a free place beats a nearer covered one.
+    #[test]
+    fn covering_the_board_is_expensive() {
+        let covered = Cost {
+            width: 100.0,
+            crossings: 0,
+            covered: 10.0,
+        };
+        assert_eq!(covered.score(), 100.0 + 10.0 * OVERLAP_COST);
+        assert!(
+            OVERLAP_COST >= 10.0,
+            "a covered place can be bought too cheaply"
+        );
     }
 
     /// A request names the model and streams, and carries the prompt as the last user turn.
@@ -4910,7 +4993,8 @@ mod tests {
             limit,
             None,
             &mut measure,
-        );
+        )
+        .expect("a reading");
         // Every arrangement the rules allow is costed the same way, and none is cheaper than the winner.
         let mut widths = Vec::new();
         for kind in candidate_kinds(None, &tree) {
@@ -4949,7 +5033,8 @@ mod tests {
             400.0,
             None,
             &mut measure,
-        );
+        )
+        .expect("a reading");
         assert!(chosen.cost.covered <= 1.0, "{chosen:?}");
         assert!(chosen.place.is_some(), "it found no place at all");
     }
