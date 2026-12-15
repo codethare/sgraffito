@@ -74,6 +74,9 @@ const BADGE_ICON_SIDE: f32 = 13.0;
 const BADGE_ICON_TOP: f32 = 3.0;
 /// How far the block and the meaning of a stretched block are kept apart.
 const TOOLBAR_LABEL_GAP: f32 = 6.0;
+/// Space between the rail's own plate and a hover caption's pill: the rail keeps its padding around the
+/// block, and the pill stands one card-hint gap clear of the plate it would otherwise touch.
+const CAPTION_CLEARANCE: f32 = TOOLBAR_PAD + CARD_HINT_GAP;
 /// Padding after a label, so text never touches the capsule's edge.
 const TOOLBAR_LABEL_PAD: f32 = 12.0;
 /// Stroke width of an icon and the inset between it and the edge of its block, in logical pixels.
@@ -3393,23 +3396,35 @@ impl Renderer {
                 // A rail block's caption is its own pill, set clear of the block: the rail stays a square and
                 // the words float beside it, the way the selection card's hint sits above its control. The
                 // drawer and a panel row are lists, and their capsules are still the row itself.
+                let legend = (control.stretched
+                    && control.block.column == 0
+                    && control.block.action == Some(ToolbarAction::More))
+                .then(|| drawer_legend(toolbar, &pill.overflow))
+                .flatten();
+                let line = TOOLBAR_TEXT_SIZE * LINE_HEIGHT_SCALE;
                 let caption = (control.stretched
                     && control.block.column == 0
                     && capsule.w > TOOLBAR_BLOCK + 0.01)
                     .then(|| {
-                        let clear = TOOLBAR_BLOCK + TOOLBAR_LABEL_GAP;
+                        let clear = TOOLBAR_BLOCK + CAPTION_CLEARANCE;
                         let block_left =
                             square_local.x + square_local.w / 2.0 < capsule.x + capsule.w / 2.0;
                         let width = (capsule.w - clear).max(0.0);
+                        // The `more` block's drawer list is one more line in the same pill, not a second
+                        // surface beside it: the pill is tall enough to hold both, with a pixel of room
+                        // under the second line for its descenders.
+                        let height = CARD_HINT_H + if legend.is_some() { line + 4.0 } else { 0.0 };
+                        // A two-line pill is taller than the block's own band, so it is centred on the
+                        // block rather than clamped to it: the legend would otherwise hang out of the pill.
                         Rect {
                             x: if block_left {
                                 capsule.x + clear
                             } else {
                                 capsule.x
                             },
-                            y: capsule.y + (capsule.h - CARD_HINT_H.min(capsule.h)) / 2.0,
+                            y: capsule.y + (TOOLBAR_BLOCK - height) / 2.0,
                             w: width,
-                            h: CARD_HINT_H.min(capsule.h),
+                            h: height,
                         }
                     });
                 // A caption is not part of the block: the pointer is on a square, and the wash, the accent
@@ -3803,37 +3818,23 @@ impl Renderer {
                         );
                     }
                 }
-                // The `more` block states what the drawer holds, on a line under its own label: a control
-                // nobody can find is a control nobody uses. It goes in the drawer's own column, which is
-                // empty while the drawer is closed, and it is not drawn while the drawer is open — then the
-                // controls are on screen, each named by its own block.
-                if control.stretched
-                && control.block.action == Some(ToolbarAction::More)
-                && let Some(legend) = drawer_legend(toolbar, &pill.overflow)
-                // The legend is not a block's label, so it carries the same ceiling by hand: a line wider
-                // than the room the rail declares would be left behind by a frame that repaints only the
-                // rail, which is what the box is for.
-                && self.text_width(&legend, TOOLBAR_TEXT_SIZE)
-                    <= toolbar_ceiling(pixmap.width() as f32 / scale) - TOOLBAR_DRAWER_X
-                {
-                    let anchor = position.point(
-                        origin,
-                        control.along + TOOLBAR_BLOCK + TOOLBAR_LABEL_GAP,
-                        TOOLBAR_DRAWER_X,
-                    );
-                    let width = self.text_width(&legend, TOOLBAR_TEXT_SIZE);
+                // The `more` block states what the drawer holds on a line under its own word, inside the same
+                // pill: a control nobody can find is a control nobody uses. It is not drawn while the drawer is
+                // open, because then the controls are on screen, each named by its own block.
+                if let (Some(caption), Some(legend)) = (caption, &legend) {
+                    let width = self.text_width(legend, TOOLBAR_TEXT_SIZE);
                     let x = if position == ToolbarPosition::Right {
-                        anchor.0 - width
+                        caption.x + caption.w - TOOLBAR_LABEL_PAD - width
                     } else {
-                        anchor.0
+                        caption.x + TOOLBAR_LABEL_PAD
                     };
                     let item = toolbar_text(
                         x,
-                        anchor.1,
-                        TOOLBAR_BLOCK,
+                        caption.y + CARD_HINT_H,
+                        line + 4.0,
                         TOOLBAR_TEXT_SIZE,
                         TOOLBAR_LABEL_TEXT,
-                        &legend,
+                        legend,
                     );
                     self.draw_text(
                         pixmap,
@@ -4551,8 +4552,17 @@ impl Renderer {
             // A row being renamed draws its buffer, so the row is measured from the text it draws:
             // measuring the old name would clip a longer one at the capsule's edge.
             let text = row_label(toolbar, &block);
-            let label =
+            let mut label =
                 (labelled && !text.is_empty()).then(|| self.text_width(text, TOOLBAR_TEXT_SIZE));
+            // The `more` block states what the drawer holds under its own word, inside the same pill, so the
+            // caption is as wide as the longer of the two lines.
+            if hovered
+                && block.action == Some(ToolbarAction::More)
+                && let Some(legend) = drawer_legend(toolbar, &overflow)
+                && let Some(held) = label.as_mut()
+            {
+                *held = held.max(self.text_width(&legend, TOOLBAR_TEXT_SIZE));
+            }
             // A row of the drawer starts a column to the right, so it has that much less of the reserve to
             // reach into: the reserve is the room a control may take from the rail's own edge, and
             // `toolbar_bounds` — what a frame that repaints only the rail damages — is that wide. A top
@@ -4583,10 +4593,10 @@ impl Renderer {
                 Some(label)
                     if column == 0
                         && !bare
-                        && TOOLBAR_BLOCK + TOOLBAR_LABEL_GAP + label + 2.0 * TOOLBAR_LABEL_PAD
+                        && TOOLBAR_BLOCK + CAPTION_CLEARANCE + label + 2.0 * TOOLBAR_LABEL_PAD
                             <= ceiling =>
                 {
-                    TOOLBAR_BLOCK + TOOLBAR_LABEL_GAP + label + 2.0 * TOOLBAR_LABEL_PAD
+                    TOOLBAR_BLOCK + CAPTION_CLEARANCE + label + 2.0 * TOOLBAR_LABEL_PAD
                 }
                 Some(label)
                     if TOOLBAR_BLOCK + TOOLBAR_LABEL_GAP + label + TOOLBAR_LABEL_PAD <= ceiling =>

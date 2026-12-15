@@ -1701,11 +1701,16 @@ fn the_rail_sits_on_a_plate() {
         !content(&wide, w, beyond, (top + 1.0) as u32),
         "the plate grew to the width of the capsule"
     );
-    // In the capsule's own row the same column does carry ink, which is the capsule and not the plate.
-    // `row_of` answers in absolute coordinates, like the box it sweeps.
+    // The caption is its own pill, set clear of the plate: the gap right after the plate is empty, and the
+    // pill begins past it. `row_of` answers in absolute coordinates, like the box it sweeps.
+    let middle = (row + BLOCK / 2.0) as u32;
     assert!(
-        content(&wide, w, beyond, (row + BLOCK / 2.0) as u32),
-        "the capsule did not reach past the plate"
+        !content(&wide, w, (plate_right + 2.0) as u32, middle),
+        "the caption touched the plate"
+    );
+    assert!(
+        content(&wide, w, (plate_right + 20.0) as u32, middle),
+        "the caption did not reach past the plate"
     );
 }
 
@@ -2642,11 +2647,11 @@ fn hovering_the_more_block_paints_the_drawer_list_inside_the_rails_box() {
         painted += 1;
     }
     assert!(painted > 0, "nothing was drawn for the drawer list");
-    // The capsule and its own label are one block tall (30), so anything taller than that is the second
-    // line the legend adds under them.
+    // The word and the drawer list are one pill: 24 pt for the word and 15.6 for the line under it, which
+    // is taller than the single-line pill a plain block opens.
     assert!(
-        rows.1 - rows.0 > 40.0,
-        "nothing was drawn under the capsule: {rows:?}"
+        rows.1 - rows.0 > 38.0,
+        "the drawer list is not on a second line inside the pill: {rows:?}"
     );
 }
 
