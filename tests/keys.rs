@@ -120,12 +120,15 @@ fn the_arrow_keys_move_the_caret() {
 }
 
 #[test]
-fn control_v_pastes_and_other_control_keys_do_not() {
+fn control_v_pastes_and_control_c_copies_the_selected_text() {
     assert_eq!(edit_action(Keysym::v, true, false), EditAction::Paste);
     assert_eq!(edit_action(Keysym::V, true, false), EditAction::Paste);
-    // Without Control, `v` is text; with it, anything else is left to the ordinary path.
+    assert_eq!(edit_action(Keysym::c, true, false), EditAction::Copy);
+    assert_eq!(edit_action(Keysym::C, true, false), EditAction::Copy);
+    // Without Control they are text; with it, anything else is left to the ordinary path.
     assert_eq!(edit_action(Keysym::v, false, false), EditAction::Local);
-    assert_eq!(edit_action(Keysym::c, true, false), EditAction::Local);
+    assert_eq!(edit_action(Keysym::c, false, false), EditAction::Local);
+    assert_eq!(edit_action(Keysym::x, true, false), EditAction::Local);
 }
 
 #[test]
@@ -589,4 +592,47 @@ fn i_and_shift_i_open_isolated_conversations() {
     // Caps lock sends `I` with no shift held: that is the board's panel, not a surprise second window.
     assert_eq!(ai_scope_for_keysym(Keysym::I, false), Some(Scope::Board));
     assert_eq!(ai_scope_for_keysym(Keysym::p, true), None);
+}
+
+#[test]
+fn shift_arrows_extend_a_text_selection_and_ctrl_c_copies_it() {
+    use sgraffito::input::{EditAction, edit_action_with_shift};
+    for (keysym, caret) in [
+        (Keysym::Left, Caret::Left),
+        (Keysym::Right, Caret::Right),
+        (Keysym::Up, Caret::Up),
+        (Keysym::Down, Caret::Down),
+    ] {
+        assert_eq!(
+            edit_action_with_shift(keysym, false, true, false),
+            EditAction::Select(caret),
+            "{keysym:?}"
+        );
+        assert_eq!(
+            edit_action_with_shift(keysym, false, false, false),
+            EditAction::Move(caret),
+            "{keysym:?}"
+        );
+    }
+    assert_eq!(
+        edit_action_with_shift(Keysym::c, true, false, false),
+        EditAction::Copy
+    );
+    assert_eq!(
+        edit_action_with_shift(Keysym::C, true, true, false),
+        EditAction::Copy
+    );
+    assert_eq!(
+        edit_action_with_shift(Keysym::v, true, false, false),
+        EditAction::Paste
+    );
+    assert_eq!(
+        edit_action_with_shift(Keysym::Left, false, true, true),
+        EditAction::InputMethod,
+        "a preedit owns its keys"
+    );
+    assert_eq!(
+        edit_action_with_shift(Keysym::Escape, false, true, true),
+        EditAction::EndText
+    );
 }

@@ -5150,6 +5150,42 @@ impl Renderer {
         }
     }
 
+    /// The character offset nearest a canvas point in the text being edited. Shaped measurement is
+    /// reused so a click in wrapped or multi-line text lands on the line that was drawn, not on the
+    /// last one.
+    pub fn text_caret_at(
+        &mut self,
+        text: &str,
+        item: &TextItem,
+        wrap: Option<f32>,
+        screen: Screen,
+        point: [f32; 2],
+    ) -> usize {
+        let prepared = self.prepare_text(text, item, screen, wrap, Markup::Raw);
+        let local_x = (point[0] - item.x) * screen.len(1.0);
+        let local_y = (point[1] - item.y) * screen.len(1.0);
+        let mut best = (0usize, f32::INFINITY);
+        let mut byte = 0usize;
+        let mut chars = 0usize;
+        loop {
+            let caret = caret_geometry(&prepared, byte, 0);
+            let cy = caret.top + caret.height * 0.5;
+            let dx = local_x - caret.x;
+            let dy = local_y - cy;
+            let distance = dx * dx + dy * dy;
+            if distance < best.1 {
+                best = (chars, distance);
+            }
+            if byte >= text.len() {
+                break;
+            }
+            let next = text[byte..].chars().next().unwrap();
+            byte += next.len_utf8();
+            chars += 1;
+        }
+        best.0
+    }
+
     /// Where a bound label belongs: horizontally centred on the container, or on the measured
     /// midpoint of a line, and vertically centred on the same point. A closed container also gives
     /// the text a wrap width, so a long label stays inside it. Measurement runs at 1:1 because the
@@ -5402,14 +5438,24 @@ impl Renderer {
         };
         let mut prepared = self.prepare_text(display.as_ref(), item, screen, wrap, markup);
         let geometry = caret_geometry(&prepared, caret.unwrap_or(committed.len()), preedit.len());
+        let origin = screen.point([item.x, item.y]);
+        let (ox, oy) = (origin[0], origin[1]);
+        if let Some((start, end)) = edit
+            .filter(|edit| edit.preedit.is_empty())
+            .and_then(|edit| edit.buffer.selection_bytes())
+        {
+            let accent = parse_hex(TOOLBAR_ACCENT);
+            let selection = Color::rgba(accent[0], accent[1], accent[2], 96);
+            for span in selection_spans(&prepared, committed, start, end) {
+                fill(pixmap, ox + span.x, oy + span.y, span.w, span.h, selection);
+            }
+        }
         self.draw_prepared_text(pixmap, item, screen, &mut prepared, reveal);
 
         if edit.is_some() {
             let size = screen.len(item.size);
             let c = parse_hex(&item.color);
             let color = Color::rgba(c[0], c[1], c[2], c[3]);
-            let origin = screen.point([item.x, item.y]);
-            let (ox, oy) = (origin[0], origin[1]);
             if let Some((x0, x1)) = geometry.preedit {
                 fill(
                     pixmap,
@@ -6878,6 +6924,44 @@ pub fn card_control_at(size: (f32, f32), x: f32, y: f32) -> Option<CardControl> 
 
 /// Where the caret and the preedit sit in a shaped line, in logical pixels relative to the
 /// text's own origin.
+/// The visual spans of a selected byte range in a shaped layout, relative to the text's origin.
+fn selection_spans(prepared: &PreparedText, text: &str, start: usize, end: usize) -> Vec<Rect> {
+    let start = cursor_at_byte(text, start);
+    let end = cursor_at_byte(text, end);
+    let mut spans = Vec::new();
+    for run in prepared.buffer.layout_runs() {
+        for (x, w) in run.highlight(start, end) {
+            if w > 0.0 {
+                spans.push(Rect {
+                    x,
+                    y: run.line_top,
+                    w,
+                    h: run.line_height,
+                });
+            }
+        }
+    }
+    spans
+}
+
+/// The paragraph line and byte offset within it that cosmic-text's cursors use for a whole-text
+/// byte offset. Newlines separate paragraphs in the buffer, so the byte after a newline belongs to
+/// the next line at offset zero.
+fn cursor_at_byte(text: &str, byte: usize) -> Cursor {
+    let mut line = 0;
+    let mut offset = byte;
+    for line_text in text.split('\n') {
+        let len = line_text.len();
+        if offset <= len {
+            return Cursor::new(line, offset);
+        }
+        offset = offset.saturating_sub(len + 1);
+        line += 1;
+    }
+    Cursor::new(line, offset)
+}
+
+/// Where the caret and its line box sit in a shaped line.
 struct CaretGeometry {
     /// Left edge of the caret.
     x: f32,
@@ -10008,6 +10092,112 @@ mod tests {
                 caret.x
             );
         }
+    }
+
+    /// A selected range paints one span per shaped line, and selecting only part of a line paints a
+    /// shorter span than selecting the whole line.
+    #[test]
+    fn a_selection_is_painted_once_per_line_or_wrapped_run() {
+        let mut renderer = Renderer::new();
+        let screen = screen(1.0);
+        let item = text_item("one two\nthree");
+        let text = "one two\nthree";
+        let prepared = renderer.prepare_text(text, &item, screen, None, Markup::Raw);
+        let all = selection_spans(&prepared, text, 0, text.len());
+        assert_eq!(all.len(), 2, "one span per line: {all:?}");
+        assert!(all.iter().all(|span| span.w > 0.0 && span.h > 0.0));
+        let partial = selection_spans(&prepared, text, 4, 11);
+        assert_eq!(
+            partial.len(),
+            2,
+            "the range crosses the newline: {partial:?}"
+        );
+        assert!(
+            partial[0].w < all[0].w,
+            "a partial line paints less: {partial:?}"
+        );
+    }
+
+    /// A click on a wrapped visual line resolves to that line's own characters, not the last line.
+    #[test]
+    fn a_click_on_a_wrapped_line_lands_on_that_lines_text() {
+        let mut renderer = Renderer::new();
+        let screen = screen(1.0);
+        let mut note = Note::new(0.0, 0.0, "#f6d32d", "2026/10/14".into());
+        note.w = 200.0;
+        let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda";
+        let item = note.text_item();
+        let wrap = note.text_box().w;
+        let lines: Vec<(usize, f32, f32)> = {
+            let prepared = renderer.prepare_text(text, &item, screen, Some(wrap), Markup::Raw);
+            prepared
+                .buffer
+                .layout_runs()
+                .map(|run| {
+                    let start = run.glyphs.first().map_or(0, |glyph| glyph.start);
+                    let caret = caret_geometry(&prepared, start, 0);
+                    (
+                        start,
+                        item.x + caret.x + 1.0,
+                        item.y + run.line_top + run.line_height * 0.5,
+                    )
+                })
+                .collect()
+        };
+        assert!(lines.len() > 2, "the fixture did not wrap: {lines:?}");
+        for (start, x, y) in lines {
+            let expected = text[..start].chars().count();
+            let found = renderer.text_caret_at(text, &item, Some(wrap), screen, [x, y]);
+            assert_eq!(found, expected, "click near byte {start} landed at {found}");
+        }
+    }
+
+    /// A selected range paints a background behind its glyphs, so it reads as selected on screen.
+    #[test]
+    fn a_selected_text_range_paints_more_ink_than_a_caret_alone() {
+        let item = text_item("abcd");
+        let plain = TextOverlay {
+            item: item.clone(),
+            buffer: TextBuffer::new("abcd"),
+            index: None,
+            note: None,
+            preedit: String::new(),
+        };
+        let mut selected = plain.clone();
+        selected.buffer.select_range(0, 4);
+        let render = |edit: &TextOverlay| {
+            let mut buffer = vec![0; 200 * 100 * 4];
+            Renderer::new().render(
+                &mut buffer,
+                200,
+                100,
+                1.0,
+                View::default(),
+                &Board::default(),
+                &Overlay {
+                    text: Some(edit.clone()),
+                    ..Default::default()
+                },
+                None,
+            );
+            buffer
+        };
+        let lit = |buffer: &[u8]| {
+            buffer
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel.iter().any(|channel| *channel > 0))
+                .count()
+        };
+        let plain = render(&plain);
+        let selected = render(&selected);
+        assert!(
+            lit(&selected) > lit(&plain) + 100,
+            "selection adds background pixels: {} vs {}",
+            lit(&selected),
+            lit(&plain)
+        );
     }
 
     /// The identity view at a given output scale, for the tests that only care about the document.

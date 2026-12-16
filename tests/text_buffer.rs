@@ -160,3 +160,78 @@ fn up_from_the_second_line_reaches_the_first_lines_end() {
     assert!(b.move_cursor(Caret::Down));
     assert_eq!(b.surrounding(), ("ab\ncd", 5));
 }
+
+#[test]
+fn shift_arrows_extend_and_shrink_one_selection() {
+    let mut b = TextBuffer::new("abcd");
+    assert_eq!(b.selection(), None);
+    assert!(b.extend_selection(Caret::Left));
+    assert_eq!(b.selection(), Some((3, 4)));
+    assert_eq!(b.selected_text(), Some("d"));
+    assert!(b.extend_selection(Caret::Left));
+    assert_eq!(b.selection(), Some((2, 4)));
+    assert_eq!(b.selected_text(), Some("cd"));
+    // Moving back toward the anchor shrinks the range; crossing it grows the other way.
+    assert!(b.extend_selection(Caret::Right));
+    assert_eq!(b.selection(), Some((3, 4)));
+    assert!(b.extend_selection(Caret::Right));
+    assert_eq!(b.selection(), None);
+    // A shift at the end of the text moves nothing and leaves no selection behind.
+    assert!(!b.extend_selection(Caret::Right));
+    assert_eq!(b.selection(), None);
+    b.place_cursor(3);
+    b.insert("x");
+    assert_eq!(b.surrounding(), ("abcxd", 4));
+}
+
+#[test]
+fn typing_or_backspace_replaces_the_selected_text() {
+    let mut b = TextBuffer::new("hello world");
+    b.select_range(0, 5);
+    b.insert("bye");
+    assert_eq!(b.surrounding(), ("bye world", 3));
+    assert_eq!(b.selection(), None);
+
+    b.select_range(4, 9);
+    assert!(b.backspace());
+    assert_eq!(b.surrounding(), ("bye ", 4));
+    assert_eq!(b.selection(), None);
+}
+
+#[test]
+fn a_plain_move_collapses_a_selection_to_its_edge() {
+    let mut b = TextBuffer::new("abcd");
+    b.select_range(1, 3);
+    assert!(b.move_cursor(Caret::Left));
+    assert_eq!(b.surrounding(), ("abcd", 1));
+    assert_eq!(b.selection(), None);
+    b.select_range(1, 3);
+    assert!(b.move_cursor(Caret::Right));
+    assert_eq!(b.surrounding(), ("abcd", 3));
+    assert_eq!(b.selection(), None);
+}
+
+#[test]
+fn word_and_all_selection_cover_multibyte_text() {
+    let mut b = TextBuffer::new("买牛奶 and 面包");
+    b.place_cursor(2);
+    assert!(b.select_word_at(2));
+    assert_eq!(b.selected_text(), Some("买牛奶"));
+    assert_eq!(b.selection_bytes(), Some((0, 9)));
+    // A click at the right edge of a word still selects that word, not the space after it.
+    b.place_cursor(5);
+    b.select_word_at(5);
+    assert_eq!(b.selected_text(), Some("and"));
+    b.select_all();
+    assert_eq!(b.selected_text(), Some("买牛奶 and 面包"));
+    assert_eq!(b.selection_bytes(), Some((0, b.text.len())));
+}
+
+#[test]
+fn move_up_and_down_extends_selection_by_line() {
+    let mut b = TextBuffer::new("ab\ncd");
+    b.place_cursor(5);
+    assert!(b.extend_selection(Caret::Up));
+    assert_eq!(b.selection(), Some((2, 5)));
+    assert_eq!(b.selected_text(), Some("\ncd"));
+}

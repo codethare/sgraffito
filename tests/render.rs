@@ -1381,6 +1381,7 @@ fn edit_frame(w: u32, h: u32, text: &str, cursor: usize, preedit: &str) -> Vec<u
             buffer: TextBuffer {
                 text: text.into(),
                 cursor,
+                ..Default::default()
             },
             index: None,
             note: None,

@@ -4948,23 +4948,34 @@ pub enum Caret {
 pub struct TextBuffer {
     pub text: String,
     pub cursor: usize,
+    /// The fixed end of a selection, in characters; `None` when nothing is selected. The caret is the
+    /// moving end, so `anchor == Some(cursor)` means a selection collapsed back to nothing.
+    pub anchor: Option<usize>,
 }
 
 impl TextBuffer {
     pub fn new(text: impl Into<String>) -> Self {
         let text = text.into();
         let cursor = text.chars().count();
-        Self { text, cursor }
+        Self {
+            text,
+            cursor,
+            anchor: None,
+        }
     }
 
-    /// Insert `s` at the caret, which ends up after it.
+    /// Insert `s` at the caret, which ends up after it. A selected range is replaced first.
     pub fn insert(&mut self, s: &str) {
+        self.delete_selection();
         let at = self.cursor_bytes();
         self.text.insert_str(at, s);
         self.cursor += s.chars().count();
     }
 
     pub fn backspace(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
         self.delete_before(1)
     }
 
@@ -4978,6 +4989,7 @@ impl TextBuffer {
         let end = self.cursor_bytes();
         self.text.replace_range(start..end, "");
         self.cursor -= n;
+        self.anchor = None;
         true
     }
 
@@ -4985,6 +4997,35 @@ impl TextBuffer {
     /// after; or one line up or down keeping the column, clamped to the shorter line. Returns
     /// whether the caret moved, so the caller can skip a repaint at the ends of the text.
     pub fn move_cursor(&mut self, caret: Caret) -> bool {
+        if let Some((start, end)) = self.selection() {
+            match caret {
+                Caret::Left => {
+                    self.cursor = start;
+                    self.anchor = None;
+                    return true;
+                }
+                Caret::Right => {
+                    self.cursor = end;
+                    self.anchor = None;
+                    return true;
+                }
+                Caret::Up | Caret::Down => self.anchor = None,
+            }
+        }
+        self.move_cursor_raw(caret)
+    }
+
+    /// Extend (or shrink) the selection from its anchor by one caret step, the way `Shift`+arrow
+    /// does. The anchor stays put when there was no selection, so a run of keys grows one range
+    /// instead of restarting it at every press.
+    pub fn extend_selection(&mut self, caret: Caret) -> bool {
+        let anchor = self.anchor.unwrap_or(self.cursor);
+        let moved = self.move_cursor_raw(caret);
+        self.anchor = Some(anchor);
+        moved
+    }
+
+    fn move_cursor_raw(&mut self, caret: Caret) -> bool {
         let (line, column) = self.line_column();
         let lines: Vec<&str> = self.text.split('\n').collect();
         let (line, column) = match caret {
@@ -5002,6 +5043,88 @@ impl TextBuffer {
             .map(|line| line.chars().count() + 1)
             .sum::<usize>()
             + column;
+        true
+    }
+
+    /// The selected character range, ordered start to end, or `None` when nothing is selected.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        (anchor != self.cursor).then(|| (anchor.min(self.cursor), anchor.max(self.cursor)))
+    }
+
+    /// Drop the selection, leaving the caret where it is.
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+    }
+
+    /// Put the caret at a character offset and drop any selection.
+    pub fn place_cursor(&mut self, at: usize) {
+        self.cursor = at.min(self.text.chars().count());
+        self.anchor = None;
+    }
+
+    /// Select a range of characters, clamped to the text. `start` is the fixed end.
+    pub fn select_range(&mut self, start: usize, end: usize) {
+        let len = self.text.chars().count();
+        let (start, end) = (start.min(len), end.min(len));
+        self.anchor = Some(start);
+        self.cursor = end;
+    }
+
+    /// Select the word around `at`, or the single character when it sits on a non-word run.
+    pub fn select_word_at(&mut self, at: usize) -> bool {
+        let len = self.text.chars().count();
+        if len == 0 {
+            self.anchor = None;
+            return false;
+        }
+        let mut at = at.min(len - 1);
+        // A click at the right edge of a word lands on the caret after it; the character under the
+        // pointer is still the last one of the word, so step back onto it.
+        let chars: Vec<char> = self.text.chars().collect();
+        if at > 0 && !word_char(chars[at]) && word_char(chars[at - 1]) {
+            at -= 1;
+        }
+        let (start, end) = word_range(&chars, at);
+        self.anchor = (start != end).then_some(start);
+        self.cursor = end;
+        start != end
+    }
+
+    /// Select the whole buffer, the way the second double-click over an active selection does.
+    pub fn select_all(&mut self) {
+        let len = self.text.chars().count();
+        self.anchor = (len > 0).then_some(0);
+        self.cursor = len;
+    }
+
+    /// The selected text, when there is one.
+    pub fn selected_text(&self) -> Option<&str> {
+        let (start, end) = self.selection()?;
+        let start = char_boundary(&self.text, start);
+        let end = char_boundary(&self.text, end);
+        Some(&self.text[start..end])
+    }
+
+    /// The selected range as byte offsets into `text`, for the renderer's shaped layout.
+    pub fn selection_bytes(&self) -> Option<(usize, usize)> {
+        let (start, end) = self.selection()?;
+        Some((
+            char_boundary(&self.text, start),
+            char_boundary(&self.text, end),
+        ))
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        let from = char_boundary(&self.text, start);
+        let to = char_boundary(&self.text, end);
+        self.text.replace_range(from..to, "");
+        self.cursor = start;
+        self.anchor = None;
         true
     }
 
@@ -5042,6 +5165,7 @@ impl TextBuffer {
         }
         self.text.replace_range(start..end, "");
         self.cursor = self.text[..start].chars().count();
+        self.anchor = None;
         true
     }
 
@@ -5049,6 +5173,38 @@ impl TextBuffer {
     pub fn preedit_at(&self) -> usize {
         self.cursor
     }
+}
+
+/// Whether a character belongs to a word for double-click selection.
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The word (or run of the same non-word kind) around `at` in `chars`.
+fn word_range(chars: &[char], at: usize) -> (usize, usize) {
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let at = at.min(chars.len() - 1);
+    let class = |c: char| {
+        if word_char(c) {
+            0
+        } else if c.is_whitespace() {
+            1
+        } else {
+            2
+        }
+    };
+    let kind = class(chars[at]);
+    let mut start = at;
+    while start > 0 && class(chars[start - 1]) == kind {
+        start -= 1;
+    }
+    let mut end = at + 1;
+    while end < chars.len() && class(chars[end]) == kind {
+        end += 1;
+    }
+    (start, end)
 }
 
 /// Byte offset of the `chars`-th character.

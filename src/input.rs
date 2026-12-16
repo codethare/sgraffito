@@ -1,5 +1,7 @@
 //! Input handling: pointer drawing, keyboard shortcuts, text input (`zwp_text_input_v3`).
 
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Instant;
 
@@ -68,6 +70,10 @@ pub enum EditAction {
     Newline,
     /// Move the caret inside the text box.
     Move(Caret),
+    /// Extend or shrink the text selection toward the caret's new position (`Shift`+arrow).
+    Select(Caret),
+    /// Copy the selected text to the compositor selection (`wl-copy`).
+    Copy,
     /// Paste the compositor's selection at the caret.
     Paste,
     /// Insert the key's text into the buffer.
@@ -80,6 +86,17 @@ pub enum EditAction {
 /// owns every key except `Esc`, which only ends the edit, so local `Backspace`/`Enter`/printable
 /// keys must not change the committed content.
 pub fn edit_action(keysym: Keysym, ctrl: bool, preedit_active: bool) -> EditAction {
+    edit_action_with_shift(keysym, ctrl, false, preedit_active)
+}
+
+/// The same decision with `Shift` known separately: `Shift`+arrow extends a selection instead of
+/// moving the caret, and `Ctrl`+`C` copies it.
+pub fn edit_action_with_shift(
+    keysym: Keysym,
+    ctrl: bool,
+    shift: bool,
+    preedit_active: bool,
+) -> EditAction {
     if preedit_active && keysym != Keysym::Escape {
         return EditAction::InputMethod;
     }
@@ -89,6 +106,16 @@ pub fn edit_action(keysym: Keysym, ctrl: bool, preedit_active: bool) -> EditActi
     if ctrl {
         return match keysym {
             Keysym::v | Keysym::V => EditAction::Paste,
+            Keysym::c | Keysym::C => EditAction::Copy,
+            _ => EditAction::Local,
+        };
+    }
+    if shift {
+        return match keysym {
+            Keysym::Left => EditAction::Select(Caret::Left),
+            Keysym::Right => EditAction::Select(Caret::Right),
+            Keysym::Up => EditAction::Select(Caret::Up),
+            Keysym::Down => EditAction::Select(Caret::Down),
             _ => EditAction::Local,
         };
     }
@@ -100,6 +127,28 @@ pub fn edit_action(keysym: Keysym, ctrl: bool, preedit_active: bool) -> EditActi
         Keysym::Up => EditAction::Move(Caret::Up),
         Keysym::Down => EditAction::Move(Caret::Down),
         _ => EditAction::Local,
+    }
+}
+
+/// Put `text` on the compositor's clipboard through `wl-copy`. `wl-copy` forks to serve the
+/// selection and its parent exits once the text is read, so waiting for it does not hold the
+/// clipboard open in this process.
+pub fn copy_to_wl_copy(text: &str) -> std::io::Result<()> {
+    let mut child = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes())?;
+    }
+    let status = child.wait()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "wl-copy exited with {status}"
+        )))
     }
 }
 
@@ -503,6 +552,7 @@ impl KeyboardHandler for App {
                         EditAction::Move(caret) => self.edit_buffer(|b| {
                             b.move_cursor(caret);
                         }),
+                        EditAction::Select(_) | EditAction::Copy => {}
                         EditAction::EndText | EditAction::Newline | EditAction::InputMethod => {}
                     }
                 }
@@ -589,6 +639,7 @@ impl KeyboardHandler for App {
                 EditAction::Move(caret) => self.edit_buffer(|b| {
                     b.move_cursor(caret);
                 }),
+                EditAction::Select(_) | EditAction::Copy => {}
                 EditAction::EndText => self.close_search(),
                 EditAction::Newline | EditAction::InputMethod => {}
             }
@@ -598,9 +649,29 @@ impl KeyboardHandler for App {
             self.refresh_toolbar();
             return;
         }
-        // While a text box is edited, printable characters are content, not shortcuts.
+        // While a text box is edited, printable characters are content, not shortcuts. A canvas
+        // text box is the target that carries a selectable range: `Shift`+arrow grows it and
+        // `Ctrl`+`C` copies it to `wl-copy`. Other fields keep a plain caret.
         if self.edit_target_mut().is_some() {
-            match edit_action(event.keysym, self.ctrl, !self.preedit_is_empty()) {
+            let canvas_text = self.outputs.values().any(|out| out.overlay.text.is_some());
+            match edit_action_with_shift(
+                event.keysym,
+                self.ctrl,
+                self.shift,
+                !self.preedit_is_empty(),
+            ) {
+                EditAction::Select(caret) => self.edit_buffer(|b| {
+                    if canvas_text {
+                        b.extend_selection(caret);
+                    } else {
+                        b.move_cursor(caret);
+                    }
+                }),
+                EditAction::Copy => {
+                    if canvas_text {
+                        self.copy_selected_text();
+                    }
+                }
                 EditAction::EndText => self.end_text_edit(),
                 EditAction::Backspace => self.edit_buffer(|b| {
                     b.backspace();
@@ -968,7 +1039,7 @@ impl App {
 
     /// Mark the output that owns the focused text edit for a whole-surface redraw: typed
     /// content and the caret are not localisable to a transient box.
-    fn mark_edit_dirty(&mut self) {
+    pub(crate) fn mark_edit_dirty(&mut self) {
         if self.ai.open && self.ai.focus {
             // The panel's input line is not an output's overlay text box: its own refresh is what puts
             // the typed characters, the caret and the preedit on screen.
@@ -1355,6 +1426,11 @@ impl App {
         }
         // A pan owns the pointer while it runs: nothing else may start under it.
         if self.panning() {
+            return;
+        }
+        // A press inside the text box being edited belongs to its text: it places the caret, or
+        // double-clicks into a selection, without ending the edit. A press outside still ends it.
+        if self.edit_text_press(key, x, y) {
             return;
         }
         // The hand tool's only gesture is a pan.
@@ -1752,6 +1828,22 @@ impl App {
         self.refresh_system_selection();
         if !self.request_clipboard(self.edit_target().is_none()) {
             log("nothing to paste from the compositor");
+        }
+    }
+
+    /// Copy the selected text of the focused text box to `wl-copy`. Nothing selected copies nothing:
+    /// `Ctrl`+`C` in a box with a caret only is not a request to take what is not marked.
+    fn copy_selected_text(&mut self) {
+        let Some((buffer, _)) = self.edit_target() else {
+            return;
+        };
+        let Some((start, end)) = buffer.selection_bytes() else {
+            return;
+        };
+        let text = &buffer.text[start..end];
+        match copy_to_wl_copy(text) {
+            Ok(()) => crate::app::log(&format!("copied {} chars to wl-copy", text.chars().count())),
+            Err(e) => crate::app::log(&format!("wl-copy failed: {e}")),
         }
     }
 

@@ -607,6 +607,12 @@ pub struct App {
     search_since: Instant,
     /// The last select press on a text box, for the quick second press that starts editing.
     last_text_press: Option<TextPress>,
+    /// The last press inside the text box being edited, for the double-click that selects a word
+    /// and the next double-click that selects the whole text. `edit_press_selected` remembers
+    /// whether a selection was already active when that press went down, because the first press of
+    /// a second double-click collapses it.
+    last_edit_press: Option<TextPress>,
+    edit_press_selected: bool,
     /// The last select press on a bindable container or linear element, for the quick second press
     /// that opens its bound label.
     last_container_press: Option<TextPress>,
@@ -882,6 +888,8 @@ impl App {
             ai_hover: None,
             ai_hover_since: None,
             last_text_press: None,
+            last_edit_press: None,
+            edit_press_selected: false,
             last_container_press: None,
             linear_drag: None,
             rename: None,
@@ -5375,6 +5383,8 @@ impl App {
 
     /// Write the text box being edited back into the document (empty boxes are dropped).
     pub(crate) fn end_text_edit(&mut self) {
+        self.last_edit_press = None;
+        self.edit_press_selected = false;
         let mut changed = false;
         let mut text_committed = false;
         let keys: Vec<u32> = self.outputs.keys().copied().collect();
@@ -5496,6 +5506,8 @@ impl App {
     pub(crate) fn clear_text_press(&mut self) {
         self.last_text_press = None;
         self.last_container_press = None;
+        self.last_edit_press = None;
+        self.edit_press_selected = false;
     }
 
     /// Paint the topmost closed shape under the pointer with the fill colour in hand, or take its fill
@@ -5564,6 +5576,7 @@ impl App {
         if is_text_double_click(self.last_text_press, index, [x, y], now) {
             self.last_text_press = None;
             self.begin_text_edit(&key, x, y);
+            self.select_edit_word_at(&key, x, y, now);
         } else {
             self.last_text_press = Some(TextPress {
                 at: now,
@@ -5572,6 +5585,103 @@ impl App {
             });
             self.select_press(key, x, y);
         }
+    }
+
+    /// The character offset under a canvas press inside the text box or note being edited, if the
+    /// press lands in its measured text box. The shaped layout decides, so wrapped and multi-line
+    /// text answers with the line actually under the pointer.
+    fn edit_text_at(&mut self, key: &u32, x: f32, y: f32) -> Option<usize> {
+        let out = self.outputs.get(key)?;
+        let edit = out.overlay.text.as_ref()?;
+        let board_name = out.board().to_string();
+        let (scale, view) = (out.scale, out.view);
+        let ann = self.doc.boards.get(&board_name)?;
+        let wrap = match edit.note {
+            Some(index) => ann.notes.get(index).map(|note| note.text_box().w),
+            None => ann.text_wrap(&edit.item),
+        };
+        let screen = Screen { scale, view };
+        let bounds = self.renderer.text_edit_bounds_wrapped(
+            &edit.buffer.text,
+            &edit.item,
+            wrap,
+            screen,
+            Markup::Raw,
+        );
+        let point = view.to_canvas([x, y]);
+        if !bounds.contains(point[0], point[1]) {
+            return None;
+        }
+        Some(
+            self.renderer
+                .text_caret_at(&edit.buffer.text, &edit.item, wrap, screen, point),
+        )
+    }
+
+    /// A press inside the text box or note being edited belongs to the text: it places the caret
+    /// under the pointer; a double-click selects the word there; double-clicking again while a
+    /// selection is active (or immediately following one) selects the whole text. Returns whether
+    /// the press was the edit's, so the caller leaves the edit open.
+    pub(crate) fn edit_text_press(&mut self, key: &u32, x: f32, y: f32) -> bool {
+        let now = Instant::now();
+        let Some(at) = self.edit_text_at(key, x, y) else {
+            return false;
+        };
+        let selected_before = self
+            .outputs
+            .get(key)
+            .and_then(|out| out.overlay.text.as_ref())
+            .is_some_and(|edit| edit.buffer.selection().is_some());
+        let double = is_text_double_click(self.last_edit_press, 0, [x, y], now);
+        let selects_all = double && (selected_before || self.edit_press_selected);
+        self.last_edit_press = Some(TextPress {
+            at: now,
+            point: [x, y],
+            index: 0,
+        });
+        self.edit_press_selected = selected_before;
+        if let Some(edit) = self
+            .outputs
+            .get_mut(key)
+            .and_then(|out| out.overlay.text.as_mut())
+        {
+            if double {
+                if selects_all {
+                    edit.buffer.select_all();
+                } else {
+                    edit.buffer.select_word_at(at);
+                }
+            } else {
+                edit.buffer.place_cursor(at);
+            }
+        }
+        self.mark_edit_dirty();
+        self.sync_text_input();
+        true
+    }
+
+    /// A double-click that opens a text box for editing also enters the selected-text state: the
+    /// word under the pointer is selected immediately, so a second double-click can widen it to the
+    /// whole text and `Shift`+arrow / `Ctrl`+`C` already have something to work on.
+    fn select_edit_word_at(&mut self, key: &u32, x: f32, y: f32, now: Instant) {
+        let Some(at) = self.edit_text_at(key, x, y) else {
+            return;
+        };
+        if let Some(edit) = self
+            .outputs
+            .get_mut(key)
+            .and_then(|out| out.overlay.text.as_mut())
+        {
+            edit.buffer.select_word_at(at);
+        }
+        self.last_edit_press = Some(TextPress {
+            at: now,
+            point: [x, y],
+            index: 0,
+        });
+        self.edit_press_selected = false;
+        self.mark_edit_dirty();
+        self.sync_text_input();
     }
 
     /// The one linear element a selection on this output holds, if it holds exactly one.
@@ -5982,6 +6092,8 @@ impl App {
     /// Put an already-identified text item under the caret. Used by a label, whose index exists
     /// before the edit, without creating the item again.
     fn begin_text_edit_index(&mut self, key: u32, index: usize) {
+        self.last_edit_press = None;
+        self.edit_press_selected = false;
         let Some(board_name) = self.outputs.get(&key).map(|out| out.board().to_string()) else {
             return;
         };
@@ -6013,6 +6125,8 @@ impl App {
 
     pub(crate) fn begin_text_edit(&mut self, key: &u32, x: f32, y: f32) {
         self.last_text_press = None;
+        self.last_edit_press = None;
+        self.edit_press_selected = false;
         let Some(board_name) = self.outputs.get(key).map(|out| out.board().to_string()) else {
             return;
         };
@@ -6297,6 +6411,8 @@ impl App {
     /// Edit a note's text through the same overlay a text box uses, with the overlay naming the note so
     /// that the caret, the preedit, the input method and the commit all know where the text belongs.
     fn enter_note(&mut self, key: &u32, index: usize) {
+        self.last_edit_press = None;
+        self.edit_press_selected = false;
         let Some(out) = self.outputs.get(key) else {
             return;
         };
