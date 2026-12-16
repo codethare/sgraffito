@@ -6922,8 +6922,6 @@ pub fn card_control_at(size: (f32, f32), x: f32, y: f32) -> Option<CardControl> 
         .map(|(control, _)| control)
 }
 
-/// Where the caret and the preedit sit in a shaped line, in logical pixels relative to the
-/// text's own origin.
 /// The visual spans of a selected byte range in a shaped layout, relative to the text's origin.
 fn selection_spans(prepared: &PreparedText, text: &str, start: usize, end: usize) -> Vec<Rect> {
     let start = cursor_at_byte(text, start);

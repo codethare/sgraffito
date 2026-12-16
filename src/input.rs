@@ -139,10 +139,13 @@ pub fn copy_to_wl_copy(text: &str) -> std::io::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes())?;
-    }
+    let written = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(text.as_bytes()),
+        None => Ok(()),
+    };
+    // Reap the child even when feeding it failed, so a closed pipe cannot leave a zombie behind.
     let status = child.wait()?;
+    written?;
     if status.success() {
         Ok(())
     } else {
