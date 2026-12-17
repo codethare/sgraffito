@@ -36,21 +36,16 @@ You create Mermaid diagrams for the sgraffito drawing board.
 Answer in the user's language. Keep prose to at most two short sentences.
 Then output exactly one fenced code block with language `mermaid`, and nothing after it.
 
-What the board can draw — choose whatever the content needs:
+What the board can draw — choose whichever fits the content:
 - a `mindmap`, one root;
 - a tree-shaped `flowchart`: one start, no node with two parents; `flowchart LR` reads right, any other
-  direction reads down;
-- a `timeline`, sections in order;
-- a `quadrantChart`, four named quadrants and the points in them.
-A mind map names its arrangement on a comment line after the first word:
+  direction reads down.
+Name the structure, content and order; never give coordinates or edge routes.
+Indent with two spaces. Keep the map to what reads on one screen: one root and at most 40 nodes, at most
+five levels below the root, and node labels at most 200 characters.
+A mind map may carry an optional layout hint comment after the first word:
   %% sgraffito layout: radial | tree | tree-down | fishbone | compare | grid
-radial is branches on rings; tree is one column per level to the right; tree-down is one row per level
-down; fishbone hangs the causes of one effect on a spine; compare is exactly two subjects and the
-attributes they share; grid turns the first-level branches into the cells of one table.
-An arrangement the content cannot carry falls back to a ring, so name the one you mean.
-
-The structure, the content and the order are yours: decide what makes the answer clearest to read.
-Indent with two spaces. Keep the map to what reads on one screen — one root and at most 40 nodes.";
+The layout rules treat it as one candidate and may choose another reading.";
 /// What the model is told when it is rearranging elements that already exist. The ids are the handles;
 /// the labels are what the reader calls them; and the geometry is never the model's to give.
 pub const PATCH_PROMPT: &str = "\
@@ -66,8 +61,9 @@ You may add an element: write the node with no marker — just its label — and
 hanging from the node above it. A markerless node whose label repeats exactly one listed element renames
 that element instead. You cannot delete: an element you leave out keeps its place.
 
-Do not give coordinates. The arrangement is computed from what you write. A mind map may name its
-arrangement on a comment line after the first word, as usual:
+Do not give coordinates. The arrangement is computed from what you write. Keep to at most 80 nodes, five
+levels below the root, and labels no longer than 200 characters. A mind map may carry an optional layout
+hint comment after the first word:
   %% sgraffito layout: radial | tree | tree-down | fishbone | compare | grid
 
 The elements, one per line, as `#id | kind | label`. The marker is part of the line, and part of every
@@ -94,6 +90,13 @@ pub const MAX_HISTORY_MESSAGES: usize = 24;
 /// The most nodes a parsed mind map may hold. Nodes beyond this are refused rather than drawn over
 /// half the board.
 pub const MAX_MINDMAP_NODES: usize = 80;
+/// The deepest level a node may sit at: the root is level 0, so this allows five steps below it.
+pub const MAX_MINDMAP_DEPTH: usize = 5;
+/// The longest label a node may hold, in characters. A longer one is refused so the repair loop can ask
+/// for a shorter answer instead of silently printing a clipped label.
+pub const MAX_MINDMAP_LABEL_CHARS: usize = 200;
+/// How many automatic repair rounds follow an invalid reply before it is refused.
+pub const MAX_REPAIR_ROUNDS: usize = 2;
 /// How often a streaming answer is re-parsed for the live preview. The model arrives in tokens; a
 /// preview per token would re-lay out the whole diagram for no visible gain.
 pub const PREVIEW_INTERVAL: Duration = Duration::from_millis(120);
@@ -238,6 +241,9 @@ fn endpoint_for(base: &str) -> String {
 pub enum Role {
     User,
     Assistant,
+    /// A compact repair note between a rejected answer and the next attempt; drawn as a line, not a
+    /// user bubble, and sent back as the user turn that states why the answer failed.
+    Repair,
 }
 
 /// One line of the transcript, as it is drawn and as it is sent back as history.
@@ -405,6 +411,9 @@ pub struct Session {
     /// An answer finished while nobody was looking at this conversation: the rail shows a mark, and
     /// opening the conversation is what settles it.
     pub unread: bool,
+    /// How many automatic repair rounds the current exchange has already used. Reset when a new
+    /// question starts; view switches and Ctrl+L never touch it.
+    pub repairs: usize,
 }
 
 impl Default for Session {
@@ -426,22 +435,17 @@ impl Session {
     }
 
     /// Take the failed attempt back out of the transcript: a send pushes the question and an empty answer
-    /// for it, so sending the same words again leaves one attempt in the log rather than two.
+    /// for it, so sending the same words again leaves one attempt in the log rather than two. Repair
+    /// notes and failed attempts after the question go with it.
     pub fn forget_failed(&mut self) {
         self.error = None;
-        if self
-            .messages
-            .last()
-            .is_some_and(|last| last.role == Role::Assistant)
-        {
+        self.repairs = 0;
+        while let Some(last) = self.messages.last() {
+            let user = last.role == Role::User;
             self.messages.pop();
-        }
-        if self
-            .messages
-            .last()
-            .is_some_and(|last| last.role == Role::User)
-        {
-            self.messages.pop();
+            if user {
+                break;
+            }
         }
     }
 
@@ -470,6 +474,7 @@ impl Session {
             place: None,
             view: None,
             unread: false,
+            repairs: 0,
         }
     }
 
@@ -603,6 +608,9 @@ pub struct Chat {
     streaming: Option<(String, Scope)>,
     generation: Option<Generation>,
     rx: Option<mpsc::Receiver<AiEvent>>,
+    /// The settings of the request in flight, kept so a repair round can re-ask without re-resolving
+    /// the environment. Memory only, like the transcript.
+    settings: Option<AiSettings>,
 }
 
 impl Default for Chat {
@@ -630,6 +638,7 @@ impl Chat {
             streaming: None,
             generation: None,
             rx: None,
+            settings: None,
         }
     }
 
@@ -795,6 +804,7 @@ impl Chat {
                 .iter()
                 .map(|message| AiMessageView {
                     user: message.role == Role::User,
+                    repair: message.role == Role::Repair,
                     text: message.text.clone(),
                     streaming: message.streaming,
                 })
@@ -856,8 +866,8 @@ impl Chat {
             .messages
             .iter()
             .rev()
-            .find(|message| message.role == Role::User)
-            .map(|message| message.text.clone())
+            .find(|message| message.role != Role::Assistant)
+            .map(prompt_text)
         else {
             return Err("there is no prompt to send".into());
         };
@@ -882,6 +892,7 @@ impl Chat {
                 "set"
             }
         ));
+        self.settings = Some(settings.clone());
         let config = curl_config(&settings, &self.api_session, &body);
         let mut child = Command::new("bwrap")
             .args(sandbox_args())
@@ -912,6 +923,45 @@ impl Chat {
         self.rx = Some(rx);
         self.streaming = Some(self.key.clone());
         Ok(())
+    }
+
+    /// Ask the model again after a reply failed validation, when repair rounds remain. Appends the
+    /// compact `repair n/2: reason` transcript line and a fresh assistant slot, then starts the request
+    /// with the settings of the last attempt.
+    pub fn start_repair(&mut self, reason: &str, ping: Ping) -> Result<(), String> {
+        if self.streaming() {
+            return Err("a request is already running".into());
+        }
+        let Some(settings) = self.settings.clone() else {
+            return Err("there is no request to repair".into());
+        };
+        let key = self.key.clone();
+        let session = self.sessions.entry(key.clone()).or_default();
+        if session.repairs >= MAX_REPAIR_ROUNDS {
+            return Err("no repair rounds left".into());
+        }
+        session.repairs += 1;
+        let round = session.repairs;
+        session.stop_streaming();
+        session.error = None;
+        session.preview = None;
+        session.patch = None;
+        session.preview_skip.clear();
+        session.preview_len = 0;
+        session.last_preview = Instant::now();
+        session.push(
+            Role::Repair,
+            format!("repair {round}/{MAX_REPAIR_ROUNDS}: {reason}"),
+            false,
+        );
+        session.push(Role::Assistant, String::new(), true);
+        let started = self.start(settings, ping);
+        if started.is_err()
+            && let Some(session) = self.sessions.get_mut(&key)
+        {
+            session.stop_streaming();
+        }
+        started
     }
 
     /// Drain what the reader has reported. `true` when anything changed on screen.
@@ -985,6 +1035,25 @@ impl Chat {
     }
 }
 
+/// What a transcript row says to the model. A repair note is the user turn that states the rejection;
+/// a user row is the prompt as typed.
+fn prompt_text(message: &Message) -> String {
+    match message.role {
+        Role::User => message.text.clone(),
+        Role::Repair => {
+            let reason = message
+                .text
+                .split_once(": ")
+                .map_or(message.text.as_str(), |(_, reason)| reason);
+            format!(
+                "The previous diagram could not be drawn: {reason}. Reply with only a corrected fenced \
+                 `mermaid` block using `mindmap` or a tree-shaped `flowchart`."
+            )
+        }
+        Role::Assistant => message.text.clone(),
+    }
+}
+
 /// One session id per process, which is what the Go endpoint groups a conversation by.
 fn session_id() -> String {
     let nanos = SystemTime::now()
@@ -1025,10 +1094,10 @@ fn request_body(
         .iter()
         .map(|message| {
             let role = match message.role {
-                Role::User => "user",
+                Role::User | Role::Repair => "user",
                 Role::Assistant => "assistant",
             };
-            json!({ "role": role, "content": message.text })
+            json!({ "role": role, "content": prompt_text(message) })
         })
         .collect();
     let mut turns = Vec::with_capacity(history.len() + 2);
@@ -1420,6 +1489,11 @@ pub fn parse_mindmap(source: &str) -> Result<MindNode, String> {
     let mut stack: Vec<MindNode> = Vec::new();
     let mut count = 0usize;
     for (depth, text) in nodes {
+        if text.chars().count() > MAX_MINDMAP_LABEL_CHARS {
+            return Err(format!(
+                "a node label is longer than {MAX_MINDMAP_LABEL_CHARS} characters"
+            ));
+        }
         if stack.is_empty() {
             stack.push(MindNode {
                 text,
@@ -1429,14 +1503,18 @@ pub fn parse_mindmap(source: &str) -> Result<MindNode, String> {
             continue;
         }
         if depth == 0 {
-            // One root per map: a second top-level line is the model starting over.
-            continue;
+            return Err("the mind map needs exactly one root".into());
         }
         count += 1;
         if count > MAX_MINDMAP_NODES {
             return Err("the mind map has too many nodes".into());
         }
         let want = depth.min(stack.len());
+        if want > MAX_MINDMAP_DEPTH {
+            return Err(format!(
+                "the mind map is deeper than {MAX_MINDMAP_DEPTH} levels below the root"
+            ));
+        }
         while stack.len() > want {
             let Some(node) = stack.pop() else { break };
             if let Some(parent) = stack.last_mut() {
@@ -1467,10 +1545,6 @@ pub enum Syntax {
     Mindmap,
     /// A `flowchart`/`graph`: arrows are the structure, and the direction token is the reading direction.
     Flowchart,
-    /// A `timeline`: sections in order, each with its events.
-    Timeline,
-    /// A `quadrantChart`: four named quadrants and the points that sit in them.
-    Quadrant,
 }
 
 /// What an answer's block holds, after its syntax is read: the structure to draw, and the arrangement its
@@ -1482,9 +1556,8 @@ pub struct Parsed {
     pub view: Option<MapKind>,
 }
 
-/// Read a Mermaid block: a `mindmap`, a tree-shaped `flowchart`, a `timeline` or a `quadrantChart`. All
-/// four become the one structure the layout understands — nodes and parents — so no geometry knows which
-/// syntax produced it.
+/// Read a Mermaid block: a `mindmap` or a tree-shaped `flowchart`. Both become the one structure the
+/// layout understands — nodes and parents — so no geometry knows which syntax produced it.
 pub fn parse_diagram(source: &str) -> Result<Parsed, String> {
     let first = source
         .lines()
@@ -1501,9 +1574,9 @@ pub fn parse_diagram(source: &str) -> Result<Parsed, String> {
             Ok(Parsed {
                 tree,
                 syntax: Syntax::Mindmap,
-                // A mind map's syntax says nothing about the arrangement: its own `%%` line may, and the
-                // shape rules do the rest.
-                view: layout_directive(source),
+                // A mind map's syntax says nothing about the arrangement; its optional layout hint and
+                // the shape rules are what the layout reads.
+                view: None,
             })
         }
         "flowchart" | "graph" => flowchart_tree(source, &first).map(|tree| Parsed {
@@ -1511,19 +1584,10 @@ pub fn parse_diagram(source: &str) -> Result<Parsed, String> {
             syntax: Syntax::Flowchart,
             view: Some(flowchart_view(&first)),
         }),
-        "timeline" => timeline_tree(source).map(|tree| Parsed {
-            tree,
-            syntax: Syntax::Timeline,
-            view: Some(MapKind::Tree(Dir::Down)),
-        }),
-        "quadrantChart" => quadrant_tree(source).map(|tree| Parsed {
-            tree,
-            syntax: Syntax::Quadrant,
-            view: Some(MapKind::Tree(Dir::Right)),
-        }),
-        _ => {
-            Err("AI did not return a Mermaid mindmap, flowchart, timeline or quadrant chart".into())
+        "timeline" | "quadrantChart" => {
+            Err("sgraffito draws mind maps and tree-shaped flowcharts only".into())
         }
+        _ => Err("AI did not return a Mermaid mindmap or tree-shaped flowchart".into()),
     }
 }
 
@@ -1643,173 +1707,34 @@ fn flowchart_tree(source: &str, header: &str) -> Result<MindNode, String> {
         labels: &std::collections::BTreeMap<String, String>,
         parents: &std::collections::BTreeMap<String, Vec<String>>,
         count: &mut usize,
+        depth: usize,
     ) -> Result<MindNode, String> {
         *count += 1;
         if *count > MAX_MINDMAP_NODES {
             return Err("the mind map has too many nodes".into());
         }
+        if depth > MAX_MINDMAP_DEPTH {
+            return Err(format!(
+                "the mind map is deeper than {MAX_MINDMAP_DEPTH} levels below the root"
+            ));
+        }
+        let text = labels.get(id).cloned().unwrap_or_else(|| id.to_string());
+        if text.chars().count() > MAX_MINDMAP_LABEL_CHARS {
+            return Err(format!(
+                "a node label is longer than {MAX_MINDMAP_LABEL_CHARS} characters"
+            ));
+        }
         let mut children = Vec::new();
         for (child, from) in parents {
             if from.first().is_some_and(|parent| parent == id) {
-                children.push(build(child, labels, parents, count)?);
+                children.push(build(child, labels, parents, count, depth + 1)?);
             }
         }
-        Ok(MindNode {
-            text: labels.get(id).cloned().unwrap_or_else(|| id.to_string()),
-            children,
-        })
+        Ok(MindNode { text, children })
     }
     let mut count = 0;
-    let tree = build(roots[0], &labels, &parents, &mut count)?;
+    let tree = build(roots[0], &labels, &parents, &mut count, 0)?;
     Ok(tree)
-}
-
-/// A timeline as a tree: the title at the root, one child per section, the section's events under it.
-fn timeline_tree(source: &str) -> Result<MindNode, String> {
-    let mut title: Option<String> = None;
-    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
-    let mut current: Option<usize> = None;
-    for raw in source.lines() {
-        let line = raw.trim();
-        if line.is_empty()
-            || line.starts_with("%%")
-            || line.starts_with("accTitle")
-            || line.starts_with("accDescr")
-        {
-            continue;
-        }
-        if line == "timeline" {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("title ") {
-            title = Some(rest.trim().to_string());
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("section ") {
-            sections.push((rest.trim().to_string(), Vec::new()));
-            current = Some(sections.len() - 1);
-            continue;
-        }
-        let events: Vec<&str> = line
-            .split(':')
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .collect();
-        if let Some(index) = current {
-            for event in events {
-                if let Some(section) = sections.get_mut(index) {
-                    section.1.push(event.to_string());
-                }
-            }
-        } else {
-            // An event before any section is a period of its own.
-            for event in events {
-                sections.push((event.to_string(), Vec::new()));
-                current = Some(sections.len() - 1);
-            }
-        }
-    }
-    if sections.is_empty() {
-        return Err("the timeline has no sections".into());
-    }
-    let body = sections
-        .into_iter()
-        .map(|(name, events)| MindNode {
-            text: name,
-            children: events
-                .into_iter()
-                .map(|text| MindNode {
-                    text,
-                    children: Vec::new(),
-                })
-                .collect(),
-        })
-        .collect();
-    Ok(MindNode {
-        text: title.unwrap_or_else(|| "Timeline".into()),
-        children: body,
-    })
-}
-
-/// A quadrant chart as a tree: the title at the root, the four quadrants under it, each holding the
-/// points that fall in it. The axes' names are not drawn (the tree has no axis to put them on).
-fn quadrant_tree(source: &str) -> Result<MindNode, String> {
-    let mut title: Option<String> = None;
-    let mut quadrants: [Option<String>; 4] = Default::default();
-    let mut points: Vec<(String, usize)> = Vec::new();
-    for raw in source.lines() {
-        let line = raw.trim();
-        if line.is_empty()
-            || line.starts_with("%%")
-            || line == "quadrantChart"
-            || line.starts_with("x-axis")
-            || line.starts_with("y-axis")
-            || line.starts_with("accTitle")
-            || line.starts_with("accDescr")
-        {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("title ") {
-            title = Some(rest.trim().to_string());
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("quadrant-")
-            && let Some((index, name)) = rest.split_once(' ')
-        {
-            let index: usize = index.trim().parse().unwrap_or(0);
-            if (1..=4).contains(&index) {
-                quadrants[index - 1] = Some(name.trim().to_string());
-            }
-            continue;
-        }
-        if let Some((name, coords)) = line.split_once(':') {
-            let inside = coords.trim().trim_start_matches('[').trim_end_matches(']');
-            let mut parts = inside
-                .split(',')
-                .map(|part| part.trim().parse::<f32>().ok());
-            if let (Some(Some(x)), Some(Some(y))) = (parts.next(), parts.next()) {
-                // Quadrant 1 is the top right, and the numbering runs counter-clockwise from it.
-                let right = x >= 0.5;
-                let top = y >= 0.5;
-                let index = match (right, top) {
-                    (true, true) => 0,
-                    (false, true) => 1,
-                    (false, false) => 2,
-                    (true, false) => 3,
-                };
-                points.push((name.trim().to_string(), index));
-            }
-        }
-    }
-    if quadrants.iter().all(Option::is_none) && points.is_empty() {
-        return Err("the quadrant chart has nothing in it".into());
-    }
-    let children = (0..4)
-        .filter_map(|index| {
-            let named = quadrants[index].clone().or_else(|| {
-                points
-                    .iter()
-                    .any(|(_, at)| *at == index)
-                    .then(|| format!("Q{}", index + 1))
-            })?;
-            let inside = points
-                .iter()
-                .filter(|(_, at)| *at == index)
-                .map(|(name, _)| MindNode {
-                    text: name.clone(),
-                    children: Vec::new(),
-                })
-                .collect();
-            Some(MindNode {
-                text: named,
-                children: inside,
-            })
-        })
-        .collect();
-    Ok(MindNode {
-        text: title.unwrap_or_else(|| "Quadrants".into()),
-        children,
-    })
 }
 
 /// What a node says, from the line the model wrote.
@@ -1946,9 +1871,10 @@ impl MapKind {
     }
 }
 
-/// The arrangement an answer asked for, from a `%% sgraffito layout: <kind>` line in its Mermaid
-/// block. A comment is invisible to Mermaid, so naming the layout leaves the block a valid mind map.
-pub fn layout_directive(source: &str) -> Option<MapKind> {
+/// The optional **Layout hint** an answer carries in a `%% sgraffito layout: <kind>` line in its Mermaid
+/// block. It adds one arrangement to the candidates the rules cost; **Fit** chooses among them and may
+/// override the hint.
+pub fn layout_hint(source: &str) -> Option<MapKind> {
     for line in source.lines() {
         let Some(rest) = line.trim().strip_prefix("%%") else {
             continue;
@@ -1995,13 +1921,9 @@ pub fn is_comparison(tree: &MindNode) -> bool {
     })
 }
 
-/// What the shape of the tree says the map is, and which readings of it are worth costing. The answer's
-/// own `%%` line is an instruction and pins one; the syntax may imply one; otherwise this table decides,
-/// and the cost only chooses between the readings the rule leaves open and the place they stand in.
-pub fn rule_kinds(tree: &MindNode, hint: Option<MapKind>) -> Vec<MapKind> {
-    if let Some(hint) = hint {
-        return vec![fit_kind(hint, tree)];
-    }
+/// What the shape of the tree says the map is, and which readings of it are worth costing before any
+/// hint is added. The cost chooses between the readings the rule leaves open and the place they stand in.
+pub fn rule_kinds(tree: &MindNode) -> Vec<MapKind> {
     if is_comparison(tree) {
         return vec![MapKind::Compare];
     }
@@ -2025,7 +1947,7 @@ pub fn rule_kinds(tree: &MindNode, hint: Option<MapKind>) -> Vec<MapKind> {
 pub fn view_cycle(tree: &MindNode) -> Vec<MapKind> {
     // The reading the structure itself suggests comes first, then every other shape this structure can
     // actually take: switching walks from the natural view outwards instead of from a fixed list.
-    let mut views = rule_kinds(tree, None);
+    let mut views = rule_kinds(tree);
     for kind in [
         MapKind::Tree(Dir::Right),
         MapKind::Tree(Dir::Down),
@@ -2735,51 +2657,56 @@ pub struct Choice {
     pub bent: usize,
 }
 
-/// The arrangements to lay out for this tree: the one the answer named, or — when it named none — what the
-/// shape of the tree allows, best guess first. A hierarchy three levels deep or more is a decomposition and
-/// reads to the right, and so is anything big; a shallow or small map goes on a ring; exactly two
-/// first-level nodes may be a comparison; a fishbone is only ever asked for, because "these are the causes
-/// of that" is not something indentation says.
+/// The readings the shape of the tree allows, with a preference added as one more candidate rather
+/// than a pin. A hierarchy three levels deep or more is a decomposition, a shallow map goes on a ring,
+/// exactly two first-level nodes may be a comparison, and a wide level is a table; a fishbone is only
+/// ever a hint, because "these are the causes of that" is not something indentation says.
 pub fn candidate_kinds(preference: Option<MapKind>, tree: &MindNode) -> Vec<MapKind> {
-    // An answer that names an arrangement is instructing, not suggesting: the reader asked for that map.
-    match preference {
-        Some(kind) => vec![fit_kind(kind, tree)],
-        None => rule_kinds(tree, None),
+    let mut kinds = rule_kinds(tree);
+    if let Some(kind) = preference {
+        let kind = fit_kind(kind, tree);
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
     }
+    kinds
 }
 
-/// The arrangements to cost: the answer's own line if it wrote one, else what the rules offer for this
-/// shape — the syntax's reading first, then the readings the structure leaves open.
+/// The arrangements to cost: what the shape of the tree allows, plus the syntax's reading and the
+/// answer's optional **Layout hint** when they name one. Every candidate goes through **Fit** with no
+/// priority for the hint, so a hint cannot buy a piercing or a crossing.
 pub fn layout_kinds(
     preference: Option<MapKind>,
     hint: Option<MapKind>,
     tree: &MindNode,
 ) -> Vec<MapKind> {
-    match preference {
-        Some(kind) => vec![fit_kind(kind, tree)],
-        None => {
-            let mut kinds = rule_kinds(tree, hint);
-            // The rule names the reading, not the only drawing: a decomposition still fits a ring, and a
-            // level of three or more branches still fits a table, so both are costed and the geometry
-            // decides. A comparison and a fishbone are left to the answer, because "two things compared"
-            // and "these are the causes" are meanings a tree's shape cannot say.
-            if levels(tree) >= 3 && !kinds.contains(&MapKind::Radial) {
-                kinds.push(MapKind::Radial);
-            }
-            // A table is a reading of a *wide* level, not of any three branches: with cell widths measured
-            // from the tier's smaller text, a three-branch decomposition costs narrower as a table than as
-            // a tree, and the shape of the answer would silently change with a font size. The width rule
-            // decides here; the view key can still show any structure as a table.
-            if tree.children.len() >= WIDE_LEVEL && !kinds.contains(&MapKind::Grid) {
-                kinds.push(fit_kind(MapKind::Grid, tree));
-            }
-            kinds
+    let mut kinds = rule_kinds(tree);
+    // The rule names the reading, not the only drawing: a decomposition still fits a ring, and a
+    // level of three or more branches still fits a table, so both are costed and the geometry decides.
+    // A comparison and a fishbone are left to the answer or a hint, because "two things compared" and
+    // "these are the causes" are meanings a tree's shape cannot say.
+    if levels(tree) >= 3 && !kinds.contains(&MapKind::Radial) {
+        kinds.push(MapKind::Radial);
+    }
+    // A table is a reading of a *wide* level, not of any three branches: with cell widths measured from
+    // the tier's smaller text, a three-branch decomposition costs narrower as a table than as a tree,
+    // and the shape of the answer would silently change with a font size. The width rule decides here;
+    // the view key can still show any structure as a table.
+    if tree.children.len() >= WIDE_LEVEL && !kinds.contains(&MapKind::Grid) {
+        kinds.push(fit_kind(MapKind::Grid, tree));
+    }
+    for extra in [hint, preference].into_iter().flatten() {
+        let kind = fit_kind(extra, tree);
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
         }
     }
+    kinds
 }
 
 /// Lay the map out in every arrangement the rules allow, put each one where it would stand, and keep the
-/// cheapest. The geometry is the same throughout — the model names a shape of answer, never a coordinate.
+/// best by **Fit**. The geometry is the same throughout — the model names structure, content and maybe a
+/// **Layout hint**, never a coordinate.
 #[allow(clippy::too_many_arguments)]
 pub fn choose_layout(
     preference: Option<MapKind>,
@@ -5079,6 +5006,79 @@ mod tests {
     }
 
     #[test]
+    fn a_repair_turn_sends_the_rejected_answer_and_a_clear_correction() {
+        let messages = vec![
+            Message {
+                role: Role::User,
+                text: "robot map".into(),
+                streaming: false,
+            },
+            Message {
+                role: Role::Assistant,
+                text: "mindmap\n  root\nother root".into(),
+                streaming: false,
+            },
+            Message {
+                role: Role::Repair,
+                text: "repair 1/2: the mind map needs exactly one root".into(),
+                streaming: false,
+            },
+            Message {
+                role: Role::Assistant,
+                text: String::new(),
+                streaming: true,
+            },
+        ];
+        let settings = AiSettings {
+            endpoint: "http://localhost".into(),
+            model: "test".into(),
+            key: String::new(),
+            timeout: Duration::from_secs(5),
+        };
+        let prompt = prompt_text(&messages[2]);
+        assert!(prompt.contains("exactly one root"), "{prompt}");
+        let body = request_body(&settings, &messages, &prompt, None, None);
+        let turns = body["messages"].as_array().unwrap();
+        let contents: Vec<&str> = turns
+            .iter()
+            .filter_map(|turn| turn["content"].as_str())
+            .collect();
+        assert!(
+            contents.iter().any(|text| text.contains("other root")),
+            "{contents:?}"
+        );
+        assert!(
+            contents
+                .iter()
+                .any(|text| text.contains("could not be drawn")),
+            "{contents:?}"
+        );
+        assert_eq!(turns.last().unwrap()["role"], serde_json::json!("user"));
+    }
+
+    #[test]
+    fn a_repair_note_has_its_own_transcript_flag_and_retry_drops_the_whole_attempt() {
+        let mut chat = Chat::new();
+        chat.session_mut().push(Role::User, "robot".into(), false);
+        chat.session_mut()
+            .push(Role::Assistant, "bad".into(), false);
+        chat.session_mut()
+            .push(Role::Repair, "repair 1/2: too many nodes".into(), false);
+        chat.session_mut()
+            .push(Role::Assistant, "still bad".into(), false);
+        chat.session_mut().repairs = 2;
+        chat.session_mut().error = Some("refused".into());
+        let view = chat.view();
+        assert!(view.messages[2].repair);
+        assert!(!view.messages[2].user);
+        assert_eq!(view.messages[2].text, "repair 1/2: too many nodes");
+        assert_eq!(chat.session().failed_question().as_deref(), Some("robot"));
+        chat.session_mut().forget_failed();
+        assert!(chat.session().messages.is_empty());
+        assert_eq!(chat.session().repairs, 0);
+    }
+
+    #[test]
     fn the_rules_read_the_shape_of_the_tree() {
         // A shallow map with nothing in common: a ring.
         let two = parse_mindmap("mindmap\n  root((Robot))\n    Sensors\n    Wheels\n").unwrap();
@@ -5111,18 +5111,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(candidate_kinds(None, &wide), vec![MapKind::Grid]);
-        // What the answer names is an instruction, fitted when the tree cannot take it at all.
+        // A hint adds a candidate; it never removes what the shape already allows.
         assert_eq!(
             candidate_kinds(Some(MapKind::Compare), &two),
-            vec![MapKind::Compare]
+            vec![MapKind::Radial, MapKind::Compare]
         );
         assert_eq!(
             candidate_kinds(Some(MapKind::Compare), &deep),
-            vec![MapKind::Radial]
+            vec![
+                MapKind::Tree(Dir::Right),
+                MapKind::Tree(Dir::Down),
+                MapKind::Radial
+            ]
         );
         assert_eq!(
             candidate_kinds(Some(MapKind::Fishbone), &two),
-            vec![MapKind::Fishbone]
+            vec![MapKind::Radial, MapKind::Fishbone]
         );
         // A decomposition is not only ever a tree: the ring is costed beside it, so the geometry can keep
         // a tall map on the screen without the answer being rewritten. A *table* is the reading of a wide
@@ -5145,16 +5149,24 @@ mod tests {
         assert!(!costed.contains(&MapKind::Compare), "{costed:?}");
         assert!(!costed.contains(&MapKind::Fishbone), "{costed:?}");
 
-        // A syntax's reading is a hint: it leads the list, and the ring is still costed beside it, so a
-        // decomposition the screen does not fit downwards is drawn on a ring rather than off the edge.
+        // A syntax's reading and the answer's layout hint are hints only: they join the candidates and
+        // never remove what the shape already allows or pin the result.
         assert_eq!(
             layout_kinds(None, Some(MapKind::Tree(Dir::Down)), &deep),
-            vec![MapKind::Tree(Dir::Down), MapKind::Radial]
+            vec![
+                MapKind::Tree(Dir::Right),
+                MapKind::Tree(Dir::Down),
+                MapKind::Radial
+            ]
         );
         assert_eq!(
             layout_kinds(Some(MapKind::Radial), Some(MapKind::Tree(Dir::Down)), &deep),
-            vec![MapKind::Radial],
-            "the answer's own line overrules the syntax"
+            vec![
+                MapKind::Tree(Dir::Right),
+                MapKind::Tree(Dir::Down),
+                MapKind::Radial
+            ],
+            "neither hint removes the rules' candidates"
         );
     }
 

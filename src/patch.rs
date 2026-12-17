@@ -196,6 +196,40 @@ pub fn plan(
     preference: Option<ai::MapKind>,
     measure: &mut TextMeasure<'_>,
 ) -> Result<Patch, String> {
+    plan_with_kinds(tree, manifest, board, frame, preference, None, measure)
+}
+
+/// Plan a patch with one arrangement pinned, for a view switch the reader asked for: the hint path
+/// lets **Fit** choose, while cycling must draw the next arrangement exactly.
+pub fn plan_pinned(
+    tree: &MindNode,
+    manifest: &Manifest,
+    board: &Board,
+    frame: Rect,
+    kind: ai::MapKind,
+    measure: &mut TextMeasure<'_>,
+) -> Result<Patch, String> {
+    plan_with_kinds(
+        tree,
+        manifest,
+        board,
+        frame,
+        None,
+        Some(vec![kind]),
+        measure,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_with_kinds(
+    tree: &MindNode,
+    manifest: &Manifest,
+    board: &Board,
+    frame: Rect,
+    preference: Option<ai::MapKind>,
+    pinned: Option<Vec<ai::MapKind>>,
+    measure: &mut TextMeasure<'_>,
+) -> Result<Patch, String> {
     let (layout_tree, added) = resolve(tree, manifest, board.next_shape_id())?;
     let new_ids: Vec<u64> = added.iter().map(|node| node.id).collect();
     let named = named_nodes(&layout_tree)?;
@@ -233,17 +267,21 @@ pub fn plan(
     // The rules name the reading; a patch also has to fit a frame that already exists, so the two trees are
     // always on the list of drawings to cost — a ring is the only reading of a shallow map, and a ring does
     // not fit a wide, short selection.
-    let mut kinds = ai::layout_kinds(preference, None, &layout_tree);
-    if preference.is_none() {
-        for kind in [
-            ai::MapKind::Tree(ai::Dir::Right),
-            ai::MapKind::Tree(ai::Dir::Down),
-        ] {
-            if !kinds.contains(&kind) {
-                kinds.push(kind);
+    let kinds = match pinned {
+        Some(kinds) => kinds,
+        None => {
+            let mut kinds = ai::layout_kinds(preference, None, &layout_tree);
+            for kind in [
+                ai::MapKind::Tree(ai::Dir::Right),
+                ai::MapKind::Tree(ai::Dir::Down),
+            ] {
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
             }
+            kinds
         }
-    }
+    };
     let mut best: Option<(f32, usize, usize, f32, Patch)> = None;
     for kind in kinds {
         let laid = ai::layout_mindmap(

@@ -84,9 +84,20 @@ A candidate arrangement of a **Reply**, judged first by whether it has any **Pie
 **Crossings** it draws, and only then by its cost. A clean reading outranks a cheaper dirty one, whatever the
 difference in size, and an arrangement with no clean candidate at all is refused rather than drawn.
 
+**Layout hint**:
+The optional `%% sgraffito layout: <kind>` line in a **Reply**; it adds the fitted arrangement to the
+candidates, but **Fit** chooses among them and may override it.
+_Avoid_: layout directive, layout instruction
+
+**Repair round**:
+One automatic re-ask after a **Reply** fails structural or layout validation, carrying the reason back to
+the model; at most two follow the first attempt, and a still-invalid **Reply** is refused.
+_Avoid_: retry, correction
+
 **Reply**:
-What the assistant answers with: prose, then at most one fenced diagram block. The block is the part the board
-can act on.
+What the assistant answers with: prose, then at most one fenced Mermaid block — a `mindmap` or a tree-shaped
+`flowchart` — and nothing after it. The block names structure, content and order, never coordinates or
+geometry.
 _Avoid_: response, answer, message
 
 **Target**:

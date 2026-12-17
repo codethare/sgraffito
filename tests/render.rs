@@ -5160,11 +5160,13 @@ fn ai_view() -> AiView {
         messages: vec![
             AiMessageView {
                 user: false,
+                repair: false,
                 text: "Here is the map.".into(),
                 streaming: false,
             },
             AiMessageView {
                 user: true,
+                repair: false,
                 text: "robot mind map".into(),
                 streaming: false,
             },
@@ -5605,6 +5607,7 @@ fn a_scroll_burst_puts_its_multiplier_on_the_strip() {
     view.messages = (0..24)
         .map(|i| AiMessageView {
             user: i % 2 == 0,
+            repair: false,
             text: format!("message {i}"),
             streaming: false,
         })
@@ -5661,6 +5664,7 @@ fn a_bubble_scrolled_out_of_the_log_stops_at_the_window() {
     long.messages = (0..20)
         .map(|i| AiMessageView {
             user: i % 2 == 0,
+            repair: false,
             text: format!("message {i}"),
             streaming: false,
         })

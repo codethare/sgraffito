@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use sgraffito::ai::{
     AiSettings, Dir, MAX_MINDMAP_NODES, MapKind, MindNode, Syntax, extract_mermaid, fit_kind,
-    inferred_kind, layout_directive, layout_mindmap, next_view, parse_diagram, parse_mindmap,
+    inferred_kind, layout_hint, layout_mindmap, next_view, parse_diagram, parse_mindmap,
     resolve_with, status_message, view_cycle,
 };
 use sgraffito::canvas::ShapeKind;
@@ -336,10 +336,32 @@ fn a_depth_jump_is_clamped_to_one_level() {
 }
 
 #[test]
-fn a_second_top_level_line_is_ignored() {
-    let map = parse_mindmap("mindmap\n  root\n    child\nother root\n").unwrap();
-    assert_eq!(map.text, "root");
-    assert_eq!(map.children.len(), 1);
+fn a_second_top_level_line_is_refused() {
+    let error = parse_mindmap("mindmap\n  root\n    child\nother root\n").unwrap_err();
+    assert!(error.contains("one root"), "{error}");
+}
+
+#[test]
+fn a_map_deeper_than_five_levels_is_refused() {
+    let ok = "mindmap\n  root\n    a\n      b\n        c\n          d\n            e\n";
+    assert!(
+        parse_mindmap(ok).is_ok(),
+        "five levels below the root are allowed"
+    );
+    let deep =
+        "mindmap\n  root\n    a\n      b\n        c\n          d\n            e\n              f\n";
+    let error = parse_mindmap(deep).unwrap_err();
+    assert!(error.contains("deeper than"), "{error}");
+}
+
+#[test]
+fn a_label_longer_than_two_hundred_characters_is_refused() {
+    let long = "x".repeat(201);
+    let source = format!("mindmap\n  root\n    {long}\n");
+    let error = parse_mindmap(&source).unwrap_err();
+    assert!(error.contains("200"), "{error}");
+    let ok = format!("mindmap\n  root\n    {}\n", "x".repeat(200));
+    assert!(parse_mindmap(&ok).is_ok());
 }
 
 #[test]
@@ -1013,27 +1035,27 @@ fn levels(depth: usize) -> MindNode {
 }
 
 #[test]
-fn a_directive_names_the_arrangement_and_anything_else_is_ignored() {
+fn a_layout_hint_names_an_arrangement_and_anything_else_is_ignored() {
     assert_eq!(
-        layout_directive("mindmap\n  %% sgraffito layout: tree\n  root\n"),
+        layout_hint("mindmap\n  %% sgraffito layout: tree\n  root\n"),
         Some(MapKind::Tree(Dir::Right))
     );
     assert_eq!(
-        layout_directive("mindmap\n  %% sg\n  root"),
+        layout_hint("mindmap\n  %% sg\n  root"),
         None,
-        "an unrelated comment is not a directive"
+        "an unrelated comment is not a hint"
     );
     assert_eq!(
-        layout_directive("mindmap\n  %% sgraffito layout: Tree\n  root"),
+        layout_hint("mindmap\n  %% sgraffito layout: Tree\n  root"),
         Some(MapKind::Tree(Dir::Right)),
         "the name is matched without case"
     );
     assert_eq!(
-        layout_directive("mindmap\n  %% sgraffito layout: spiral\n  root"),
+        layout_hint("mindmap\n  %% sgraffito layout: spiral\n  root"),
         None,
         "an unknown arrangement is not silently accepted"
     );
-    assert_eq!(layout_directive("mindmap\n  root"), None);
+    assert_eq!(layout_hint("mindmap\n  root"), None);
     for kind in [
         MapKind::Radial,
         MapKind::Tree(Dir::Right),
@@ -1533,35 +1555,27 @@ fn a_flowchart_is_read_as_the_tree_it_draws() {
 }
 
 #[test]
-fn a_timeline_and_a_quadrant_chart_are_read_as_trees() {
-    let timeline = parse_diagram(
-        "timeline\n  title Media\n  section 2002\n    LinkedIn\n  section 2004\n    Facebook : Flickr\n",
-    )
-    .unwrap();
-    assert_eq!(timeline.syntax, Syntax::Timeline);
-    assert_eq!(timeline.tree.text, "Media");
-    assert_eq!(timeline.tree.children.len(), 2);
-    assert_eq!(timeline.tree.children[0].text, "2002");
-    assert_eq!(timeline.tree.children[0].children[0].text, "LinkedIn");
-    assert_eq!(timeline.tree.children[1].children.len(), 2);
-    assert_eq!(timeline.view, Some(MapKind::Tree(Dir::Down)));
+fn timeline_and_quadrant_charts_are_refused() {
+    for source in [
+        "timeline\n  title Media\n  section 2002\n    LinkedIn\n",
+        "quadrantChart\n  title Reach\n  quadrant-1 Grow\n  Widget: [0.8, 0.7]\n",
+    ] {
+        let error = parse_diagram(source).unwrap_err();
+        assert!(
+            error.contains("mind maps and tree-shaped flowcharts only"),
+            "{error}"
+        );
+    }
+}
 
-    let quadrant = parse_diagram(
-        "quadrantChart\n  title Reach\n  x-axis Low --> High\n  y-axis Low --> High\n  quadrant-1 Grow\n  quadrant-2 Hold\n  quadrant-3 Drop\n  quadrant-4 Watch\n  Widget: [0.8, 0.7]\n  Gadget: [0.2, 0.3]\n",
-    )
-    .unwrap();
-    assert_eq!(quadrant.syntax, Syntax::Quadrant);
-    assert_eq!(quadrant.tree.text, "Reach");
-    let quarters: Vec<&str> = quadrant
-        .tree
-        .children
-        .iter()
-        .map(|q| q.text.as_str())
-        .collect();
-    assert_eq!(quarters, vec!["Grow", "Hold", "Drop", "Watch"]);
-    // A point sits under its quadrant: the top-right one first.
-    assert_eq!(quadrant.tree.children[0].children[0].text, "Widget");
-    assert_eq!(quadrant.tree.children[2].children[0].text, "Gadget");
+#[test]
+fn the_prompts_offer_only_the_two_drawable_syntaxes() {
+    for prompt in [sgraffito::ai::SYSTEM_PROMPT, sgraffito::ai::PATCH_PROMPT] {
+        assert!(prompt.contains("mindmap") && prompt.contains("flowchart"));
+        assert!(!prompt.contains("timeline"), "{prompt}");
+        assert!(!prompt.contains("quadrant"), "{prompt}");
+    }
+    assert!(sgraffito::ai::SYSTEM_PROMPT.contains("optional layout hint"));
 }
 
 #[test]

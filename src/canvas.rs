@@ -4720,6 +4720,8 @@ pub enum AiButton {
 pub struct AiMessageView {
     /// A user message sits on the right; the assistant's on the left.
     pub user: bool,
+    /// A compact repair line between a rejected answer and the next attempt.
+    pub repair: bool,
     pub text: String,
     pub streaming: bool,
 }

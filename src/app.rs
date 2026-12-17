@@ -2200,9 +2200,13 @@ impl App {
             self.refresh_toolbar();
             return;
         }
-        self.refresh_ai_preview();
-        if self.ai.session().error.is_none() {
-            self.commit_ai_preview();
+        match self.refresh_ai_preview() {
+            Ok(()) => {
+                if self.ai.session().error.is_none() {
+                    self.commit_ai_preview();
+                }
+            }
+            Err(reason) => self.ai_validation_failed(reason),
         }
         self.refresh_toolbar();
     }
@@ -2517,6 +2521,7 @@ impl App {
             session.preview = None;
             session.error = None;
             session.follow = true;
+            session.repairs = 0;
             session.push(crate::ai::Role::User, prompt, false);
             session.push(crate::ai::Role::Assistant, String::new(), true);
             session.input = TextBuffer::new("");
@@ -2625,7 +2630,7 @@ impl App {
                 .filter(|message| !message.text.is_empty())
                 .map_or(0, |message| message.text.len());
             if answer_len != self.ai.session().preview_len {
-                self.refresh_ai_preview();
+                let _ = self.refresh_ai_preview();
             }
         }
         if was && !streaming {
@@ -2635,9 +2640,13 @@ impl App {
                     self.ai.clear_preview();
                     self.refresh_ai();
                 } else {
-                    self.refresh_ai_preview();
-                    if self.ai.session().error.is_none() {
-                        self.commit_ai_preview();
+                    match self.refresh_ai_preview() {
+                        Ok(()) => {
+                            if self.ai.session().error.is_none() {
+                                self.commit_ai_preview();
+                            }
+                        }
+                        Err(reason) => self.ai_validation_failed(reason),
                     }
                 }
                 self.ai.session_mut().follow = true;
@@ -2660,13 +2669,14 @@ impl App {
     }
 
     /// Re-parse the answer so far and lay it out. A half-received answer that does not parse yet keeps
-    /// the previous preview; a complete one that does not parse is an error and changes no document.
-    fn refresh_ai_preview(&mut self) {
+    /// the previous preview and answers `Ok`; a complete one that fails validation clears the preview and
+    /// answers the reason so the caller can start a repair round or finally refuse it.
+    fn refresh_ai_preview(&mut self) -> Result<(), String> {
         let Some(last) = self.ai.session().messages.last() else {
-            return;
+            return Ok(());
         };
         if last.role != crate::ai::Role::Assistant {
-            return;
+            return Ok(());
         }
         let text = last.text.clone();
         let streaming = last.streaming;
@@ -2674,44 +2684,31 @@ impl App {
         // than drawing a new diagram. The manifest is read here, not at the panel's open: it is what the
         // request described.
         if let Some(manifest) = self.ai.session().manifest.clone() {
-            self.refresh_ai_patch(&text, &manifest, streaming);
-            return;
+            return self.refresh_ai_patch(&text, &manifest, streaming);
         }
-        let failure = "AI did not return a valid Mermaid mindmap".to_string();
-        let mermaid = crate::ai::extract_mermaid(&text);
-        // The syntax says what is written — a mind map, a flowchart, a timeline, a quadrant chart — and the
-        // structure it yields is what every arrangement is drawn from.
-        let parsed = mermaid
-            .as_deref()
-            .map(crate::ai::parse_diagram)
-            .unwrap_or_else(|| Err(failure.clone()));
-        let parsed = match parsed {
+        let Some(mermaid) = crate::ai::extract_mermaid(&text) else {
+            if streaming {
+                return Ok(());
+            }
+            self.ai.clear_preview();
+            return Err("the reply contained no mermaid block".into());
+        };
+        // The syntax says what is written — a mind map or a tree-shaped flowchart — and the structure
+        // it yields is what every arrangement is drawn from.
+        let parsed = match crate::ai::parse_diagram(&mermaid) {
             Ok(parsed) => parsed,
-            Err(reason) => {
-                if !streaming && self.ai.session().error.is_none() {
-                    self.ai.session_mut().error = Some(
-                        if reason.starts_with("the mind map")
-                            || reason.starts_with("the flowchart")
-                            || reason.starts_with("the timeline")
-                            || reason.starts_with("the quadrant")
-                        {
-                            reason
-                        } else {
-                            failure
-                        },
-                    );
-                    self.ai.clear_preview();
-                    self.refresh_ai();
-                    self.dirty = true;
+            Err(why) => {
+                if streaming {
+                    return Ok(());
                 }
-                return;
+                self.ai.clear_preview();
+                return Err(why);
             }
         };
         let tree = parsed.tree;
-        // The answer's own `%%` line is an instruction and pins the arrangement. A syntax that implies one
-        // is a hint the rules weigh, and with neither, the shape of the tree decides: the cheapest of the
-        // arrangements the rule allows is the one drawn.
-        let preference = mermaid.as_deref().and_then(crate::ai::layout_directive);
+        // The answer's own `%%` line and a flowchart direction are optional layout hints: one candidate
+        // each among the arrangements the rules allow, all ranked by Fit with no hint given priority.
+        let preference = crate::ai::layout_hint(&mermaid);
         let hint = parsed.view;
         let (anchor, room, color, seed) = {
             let session = self.ai.session();
@@ -2748,15 +2745,11 @@ impl App {
         let choice = match choice {
             Ok(choice) => choice,
             Err(why) => {
-                if !streaming {
-                    let session = self.ai.session_mut();
-                    session.error = Some(why.clone());
-                    session.preview = None;
-                    self.refresh_ai();
-                    self.dirty = true;
-                    log(&format!("ai: refused - {why}"));
+                if streaming {
+                    return Ok(());
                 }
-                return;
+                self.ai.clear_preview();
+                return Err(why);
             }
         };
         if !streaming {
@@ -2781,9 +2774,46 @@ impl App {
         session.preview = Some(board);
         session.view = Some(choice.kind);
         session.place = place;
+        session.error = None;
         session.last_preview = Instant::now();
         session.preview_len = answer_len;
         self.refresh_ai();
+        Ok(())
+    }
+
+    /// A reply failed structural or layout validation: start the next repair round when one is left
+    /// (recording the compact repair line), otherwise record the final refusal and log it. Transport and
+    /// Stop failures never reach here.
+    fn ai_validation_failed(&mut self, reason: String) {
+        let used = self.ai.session().repairs;
+        if used < crate::ai::MAX_REPAIR_ROUNDS {
+            match self.ai.start_repair(&reason, self.ping.clone()) {
+                Ok(()) => {
+                    log(&format!(
+                        "ai: repair round {}/{} - {reason}",
+                        used + 1,
+                        crate::ai::MAX_REPAIR_ROUNDS
+                    ));
+                    self.refresh_ai();
+                    self.refresh_toolbar();
+                    self.dirty = true;
+                    return;
+                }
+                Err(e) => {
+                    self.ai.session_mut().error = Some(e);
+                }
+            }
+        } else {
+            let session = self.ai.session_mut();
+            session.error = Some(reason.clone());
+            session.preview = None;
+            session.patch = None;
+            session.preview_skip.clear();
+            log(&format!("ai: refused - {reason}"));
+        }
+        self.refresh_ai();
+        self.refresh_toolbar();
+        self.dirty = true;
     }
 
     /// Draw the last answer again in another arrangement, without asking the model anything: the Mermaid
@@ -3072,39 +3102,42 @@ impl App {
     /// Read a selection-scope answer as a patch: the same mermaid tree, with nodes that name the
     /// elements the request listed. Nothing is committed here; the preview is what the frame draws over
     /// the still-committed originals.
-    fn refresh_ai_patch(&mut self, text: &str, manifest: &crate::patch::Manifest, streaming: bool) {
+    fn refresh_ai_patch(
+        &mut self,
+        text: &str,
+        manifest: &crate::patch::Manifest,
+        streaming: bool,
+    ) -> Result<(), String> {
         let Some(mermaid) = crate::ai::extract_mermaid(text) else {
-            if !streaming {
-                let session = self.ai.session_mut();
-                session.error = Some("the reply contained no mermaid block".into());
-                session.preview = None;
-                session.preview_skip.clear();
-                self.refresh_ai();
-                self.dirty = true;
+            if streaming {
+                return Ok(());
             }
-            return;
+            let session = self.ai.session_mut();
+            session.patch = None;
+            session.preview = None;
+            session.preview_skip.clear();
+            return Err("the reply contained no mermaid block".into());
         };
         let parsed = match crate::ai::parse_diagram(&mermaid) {
             Ok(parsed) => parsed,
             Err(why) => {
-                if !streaming {
-                    let session = self.ai.session_mut();
-                    session.error = Some(why);
-                    session.patch = None;
-                    session.preview = None;
-                    self.refresh_ai();
-                    self.dirty = true;
+                if streaming {
+                    return Ok(());
                 }
-                return;
+                let session = self.ai.session_mut();
+                session.patch = None;
+                session.preview = None;
+                session.preview_skip.clear();
+                return Err(why);
             }
         };
         let board_name = self.ai.board().to_string();
         let Some(frame) = self.ai.session().seed.as_ref().map(|seed| seed.frame) else {
-            return;
+            return Ok(());
         };
-        let preference = crate::ai::layout_directive(&mermaid);
+        let preference = crate::ai::layout_hint(&mermaid);
         let Some(board) = self.doc.boards.get(&board_name) else {
-            return;
+            return Ok(());
         };
         let renderer = &mut self.renderer;
         let plan = crate::patch::plan(
@@ -3125,13 +3158,14 @@ impl App {
                 session.error = None;
             }
             Err(why) => {
-                if !streaming {
-                    let session = self.ai.session_mut();
-                    session.error = Some(why.clone());
-                    session.patch = None;
-                    session.preview = None;
-                    log(&format!("ai: patch refused - {why}"));
+                if streaming {
+                    return Ok(());
                 }
+                let session = self.ai.session_mut();
+                session.patch = None;
+                session.preview = None;
+                session.preview_skip.clear();
+                return Err(why);
             }
         }
         // The answer's length is what the pump compares against; without this record a stream that has
@@ -3141,6 +3175,7 @@ impl App {
         session.preview_len = text.len();
         self.refresh_ai();
         self.dirty = true;
+        Ok(())
     }
 
     /// Draw a selection-scope answer again in another arrangement: the reply is still in the transcript,
@@ -3170,12 +3205,12 @@ impl App {
             return false;
         };
         let renderer = &mut self.renderer;
-        let plan = crate::patch::plan(
+        let plan = crate::patch::plan_pinned(
             &parsed.tree,
             manifest,
             board,
             frame,
-            Some(next),
+            next,
             &mut |text, size, wrap| renderer.measure_text(text, size, wrap),
         );
         match plan {

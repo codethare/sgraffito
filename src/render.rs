@@ -2716,23 +2716,30 @@ impl Renderer {
                 continue;
             }
             // The plate is cut at the log's edges: a bubble scrolled half out of the window must not
-            // paint over the header above it or the input line below it.
+            // paint over the header above it or the input line below it. A repair note is a plain
+            // muted line between the two attempts, not a bubble of its own.
             let (plate, cut) = trim_to(bubble, layout.log);
-            round_rect(
-                pixmap,
-                screen.ui_rect(plate),
-                if cut { 0.0 } else { AI_BUBBLE_RADIUS * scale },
-                parse_hex(if message.user {
-                    AI_BUBBLE_USER
-                } else {
-                    AI_BUBBLE_ASSISTANT
-                }),
-                None,
-            );
+            if !message.repair {
+                round_rect(
+                    pixmap,
+                    screen.ui_rect(plate),
+                    if cut { 0.0 } else { AI_BUBBLE_RADIUS * scale },
+                    parse_hex(if message.user {
+                        AI_BUBBLE_USER
+                    } else {
+                        AI_BUBBLE_ASSISTANT
+                    }),
+                    None,
+                );
+            }
             let item = TextItem {
                 x: bubble.x + AI_BUBBLE_PAD,
                 y: bubble.y + AI_BUBBLE_PAD,
-                color: AI_TEXT.to_string(),
+                color: if message.repair {
+                    AI_MUTED.to_string()
+                } else {
+                    AI_TEXT.to_string()
+                },
                 size: AI_TEXT_SIZE,
                 text: display.clone(),
                 link: None,
