@@ -2378,19 +2378,89 @@ fn unique_channel(parent: &Placed, placed: &[Placed]) -> f32 {
 /// so a route is walked at this pitch: dense enough that the curve follows the route, and sparse enough
 /// that its corners are rounded rather than sharp.
 const CHANNEL_STEP: f32 = 9.0;
+/// The radius of the smooth arc a right-angle route corner turns through; shortened when a segment is
+/// too short to give the arc both of its legs.
+const CORNER_RADIUS: f32 = 14.0;
+/// How finely an arc is sampled: each sample turns a small angle, so the renderer's curve follows the arc
+/// rather than cutting across it.
+const CORNER_STEP: f32 = 4.0;
 
-/// The walk along an orthogonal route: every corner kept, and a sample every [`CHANNEL_STEP`] between them.
+/// The walk along an orthogonal route: every right-angle corner is replaced by a smooth quadratic arc
+/// tangent to the two straight runs, and the straight runs are sampled every [`CHANNEL_STEP`].
 fn channel_path(corners: &[[f32; 2]]) -> Vec<[f32; 2]> {
-    let mut out = Vec::new();
-    for pair in corners.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
+    let count = corners.len();
+    if count < 2 {
+        return corners.to_vec();
+    }
+    let mut entry = corners.to_vec();
+    let mut exit = corners.to_vec();
+    for index in 1..count - 1 {
+        let before = corners[index - 1];
+        let corner = corners[index];
+        let after = corners[index + 1];
+        let incoming = [corner[0] - before[0], corner[1] - before[1]];
+        let outgoing = [after[0] - corner[0], after[1] - corner[1]];
+        let before_len = incoming[0].hypot(incoming[1]);
+        let after_len = outgoing[0].hypot(outgoing[1]);
+        if before_len < 0.01 || after_len < 0.01 {
+            continue;
+        }
+        let u_in = [incoming[0] / before_len, incoming[1] / before_len];
+        let u_out = [outgoing[0] / after_len, outgoing[1] / after_len];
+        // Collinear runs are one straight line, not a corner to arc.
+        if u_in[0] * u_out[0] + u_in[1] * u_out[1] > 0.9995 {
+            continue;
+        }
+        let radius = CORNER_RADIUS.min(before_len * 0.5).min(after_len * 0.5);
+        entry[index] = [corner[0] - u_in[0] * radius, corner[1] - u_in[1] * radius];
+        exit[index] = [corner[0] + u_out[0] * radius, corner[1] + u_out[1] * radius];
+    }
+    let mut out = vec![corners[0]];
+    let push = |out: &mut Vec<[f32; 2]>, point: [f32; 2]| {
+        if out
+            .last()
+            .is_none_or(|last| (last[0] - point[0]).abs().max((last[1] - point[1]).abs()) > 0.05)
+        {
+            out.push(point);
+        }
+    };
+    let straight = |out: &mut Vec<[f32; 2]>, a: [f32; 2], b: [f32; 2]| {
         let span = (b[0] - a[0]).abs() + (b[1] - a[1]).abs();
         let steps = (span / CHANNEL_STEP).ceil().max(1.0) as usize;
-        for step in 1..steps {
+        for step in 1..=steps {
             let t = step as f32 / steps as f32;
-            out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+            push(out, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
         }
-        out.push(b);
+    };
+    for index in 1..count {
+        let to = entry[index];
+        straight(&mut out, exit[index - 1], to);
+        if index == count - 1 {
+            break;
+        }
+        let corner = corners[index];
+        let end = exit[index];
+        if (entry[index][0] - corner[0])
+            .abs()
+            .max((entry[index][1] - corner[1]).abs())
+            > 0.01
+        {
+            let span = (entry[index][0] - end[0]).hypot(entry[index][1] - end[1]);
+            let steps = ((span / CORNER_STEP).ceil() as usize).clamp(3, 16);
+            for step in 1..=steps {
+                let t = step as f32 / steps as f32;
+                let a = (1.0 - t) * (1.0 - t);
+                let b = 2.0 * (1.0 - t) * t;
+                let c = t * t;
+                push(
+                    &mut out,
+                    [
+                        a * entry[index][0] + b * corner[0] + c * end[0],
+                        a * entry[index][1] + b * corner[1] + c * end[1],
+                    ],
+                );
+            }
+        }
     }
     out
 }
@@ -2552,12 +2622,20 @@ impl Route {
             // root reaches its subjects this way; its stacks are routed in `assemble_routed`.
             Route::ByAxis | Route::Compare(_) => {
                 let (dx, dy) = ((to[0] - from[0]).abs(), (to[1] - from[1]).abs());
-                if dy >= dx * ELBOW_RATIO {
-                    vec![[from[0], down], [to[0], down]]
+                let corners = if dy >= dx * ELBOW_RATIO {
+                    vec![from, [from[0], down], [to[0], down], to]
                 } else if dx >= dy * ELBOW_RATIO {
-                    vec![[across, from[1]], [across, to[1]]]
+                    vec![from, [across, from[1]], [across, to[1]], to]
                 } else {
                     Vec::new()
+                };
+                if corners.is_empty() {
+                    corners
+                } else {
+                    let mut path = channel_path(&corners);
+                    path.remove(0);
+                    path.pop();
+                    path
                 }
             }
         };
@@ -4785,6 +4863,75 @@ mod tests {
                 cos.acos().to_degrees()
             })
             .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn an_orthogonal_route_turns_its_right_angles_into_smooth_arcs() {
+        let points = channel_path(&[[0.0, 0.0], [100.0, 0.0], [100.0, 100.0]]);
+        assert!(points.len() > 12, "the arc is sampled: {points:?}");
+        let turn = worst_turn(&points);
+        assert!(
+            turn < 30.0,
+            "a right-angle route still turns {turn:.1}° at a corner: {points:?}"
+        );
+        assert!(
+            !points.contains(&[100.0, 0.0]),
+            "the exact corner point is cut by the arc"
+        );
+        // A short corner scales its arc down instead of overshooting its legs.
+        let short = channel_path(&[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0]]);
+        let short_turn = worst_turn(&short);
+        assert!(
+            short_turn < 45.0,
+            "a short corner still turns {short_turn:.1}°: {short:?}"
+        );
+    }
+
+    #[test]
+    fn a_generated_table_edge_has_no_right_angle_vertices() {
+        let leaf = |text: &str| MindNode {
+            text: text.to_string(),
+            children: Vec::new(),
+        };
+        let map = MindNode {
+            text: "robot".to_string(),
+            children: (0..7)
+                .map(|index| MindNode {
+                    text: format!("part {index}"),
+                    children: vec![leaf(&format!("a{index}")), leaf(&format!("b{index}"))],
+                })
+                .collect(),
+        };
+        let mut measure = |text: &str, size: f32, _: Option<f32>| {
+            (text.chars().count() as f32 * size * 0.6, size * 1.35)
+        };
+        let board = layout_mindmap(
+            MapKind::Grid,
+            &map,
+            [100.0, 600.0],
+            600.0,
+            "#e01b24",
+            &mut measure,
+        );
+        for line in board
+            .shapes
+            .iter()
+            .filter(|shape| shape.kind == ShapeKind::Line)
+        {
+            let mut vertices = vec![line.from];
+            vertices.extend(line.points.iter().copied());
+            vertices.push(line.to);
+            if vertices.len() < 3 {
+                continue;
+            }
+            let turn = worst_turn(&vertices);
+            assert!(
+                turn < 45.0,
+                "edge {} turns {turn:.1}° at a corner: {:?}",
+                line.id,
+                line.points
+            );
+        }
     }
 
     #[test]
