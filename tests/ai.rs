@@ -1025,6 +1025,34 @@ fn entering_the_same_board_does_not_reset_it() {
     assert_eq!(chat.session().messages.len(), 1);
 }
 
+#[test]
+fn transcript_selection_crosses_messages_and_counts_multibyte_characters() {
+    use sgraffito::ai::{Role, transcript_selected_text, transcript_text};
+    let messages = vec![
+        sgraffito::ai::Message {
+            role: Role::User,
+            text: "你好".into(),
+            streaming: false,
+        },
+        sgraffito::ai::Message {
+            role: Role::Assistant,
+            text: "world\nnext".into(),
+            streaming: false,
+        },
+    ];
+    assert_eq!(transcript_text(&messages), "你好\nworld\nnext");
+    // "你好" is two characters, the separator is one, so the second message starts at char 3.
+    assert_eq!(
+        transcript_selected_text(&messages, Some((1, 5))).as_deref(),
+        Some("好\nwo")
+    );
+    assert_eq!(
+        transcript_selected_text(&messages, Some((4, 2))).as_deref(),
+        Some("\nw")
+    );
+    assert_eq!(transcript_selected_text(&messages, Some((2, 2))), None);
+}
+
 // ---- the arrangement of a map --------------------------------------------------------------------
 
 fn levels(depth: usize) -> MindNode {

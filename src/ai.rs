@@ -414,6 +414,10 @@ pub struct Session {
     /// How many automatic repair rounds the current exchange has already used. Reset when a new
     /// question starts; view switches and Ctrl+L never touch it.
     pub repairs: usize,
+    /// The selected transcript range as character offsets into the messages joined by newlines.
+    pub selection: Option<(usize, usize)>,
+    /// Where the right-click copy menu was opened, in logical screen pixels; cleared when dismissed.
+    pub copy_menu: Option<[f32; 2]>,
 }
 
 impl Default for Session {
@@ -475,6 +479,8 @@ impl Session {
             view: None,
             unread: false,
             repairs: 0,
+            selection: None,
+            copy_menu: None,
         }
     }
 
@@ -561,6 +567,34 @@ pub enum Attention {
     Done,
     /// A request failed or was stopped, and nobody has read why.
     Failed,
+}
+
+/// The transcript as one string: every message in order, separated by a newline. Selection offsets are
+/// characters in this string so a drag can cross bubbles without knowing which message it started in.
+pub fn transcript_text(messages: &[Message]) -> String {
+    let mut out = String::new();
+    for (index, message) in messages.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(&message.text);
+    }
+    out
+}
+
+/// The selected slice of the transcript, or `None` when nothing non-empty is selected.
+pub fn transcript_selected_text(
+    messages: &[Message],
+    selection: Option<(usize, usize)>,
+) -> Option<String> {
+    let (anchor, focus) = selection?;
+    let (start, end) = (anchor.min(focus), anchor.max(focus));
+    if start == end {
+        return None;
+    }
+    let text = transcript_text(messages);
+    let selected: String = text.chars().skip(start).take(end - start).collect();
+    (!selected.is_empty()).then_some(selected)
 }
 
 /// Which of a board's conversations the panel shows. The board has one of its own, opened by `I`; the
@@ -780,6 +814,7 @@ impl Chat {
         session.preview = None;
         session.patch = None;
         session.preview_skip.clear();
+        session.copy_menu = None;
     }
 
     /// The board an answer is arriving for, if one is.
@@ -817,6 +852,8 @@ impl Chat {
             burst: session.burst_drawn,
             grow: 1.0,
             view: session.view.map(|kind| kind.name()),
+            selection: session.selection,
+            copy_menu: session.copy_menu,
         }
     }
 
@@ -949,6 +986,8 @@ impl Chat {
         session.preview_skip.clear();
         session.preview_len = 0;
         session.last_preview = Instant::now();
+        session.selection = None;
+        session.copy_menu = None;
         session.push(
             Role::Repair,
             format!("repair {round}/{MAX_REPAIR_ROUNDS}: {reason}"),

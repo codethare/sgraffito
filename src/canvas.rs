@@ -4745,6 +4745,10 @@ pub struct AiView {
     pub grow: f32,
     /// The arrangement the diagram on the board was drawn with, as it is named to the reader.
     pub view: Option<&'static str>,
+    /// Selected transcript range in flattened character offsets.
+    pub selection: Option<(usize, usize)>,
+    /// Where the right-click copy menu is open, in logical screen pixels.
+    pub copy_menu: Option<[f32; 2]>,
     /// Whether the input line has the keyboard: an empty field shows its caret only while it does.
     pub focus: bool,
     /// Which control the pointer is on, and how far its wash has opened.
@@ -4765,6 +4769,8 @@ impl Default for AiView {
             // A panel that has no animation of its own is settled at its full size.
             grow: 1.0,
             view: None,
+            selection: None,
+            copy_menu: None,
             focus: false,
             hover: None,
             hover_grow: 1.0,

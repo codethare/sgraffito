@@ -376,6 +376,8 @@ continuous slide is a single step, and it is repeated flicks that speed up.
 `https://opencode.ai/inference/go` — gets `/openai/v1/chat/completions`. So
 `base_url = "https://opencode.ai/zen/go/v1"` posts to `https://opencode.ai/zen/go/v1/chat/completions`.
 
+Dragging across the AI transcript selects its text across bubbles and repair lines; `Ctrl`+`C` copies that selection to the compositor selection through `wl-copy`, and right-clicking the selected text opens a `copy` label whose press copies the same slice.
+
 Each board has its own conversation: the transcript, the draft in the input line, the error and the
 diagram are per board, and switching boards switches all of them. A prompt therefore never continues
 another board's conversation, and a follow-up replaces only the diagram its own board's conversation

@@ -80,6 +80,8 @@ pub const PAN_STEP_FAR: f32 = 400.0;
 pub const TEXT_SIZE: f32 = 18.0;
 
 pub(crate) const BTN_LEFT: u32 = 0x110;
+/// The right button, used by the AI transcript's copy menu.
+pub(crate) const BTN_RIGHT: u32 = 0x111;
 /// The wheel, pressed: a pan anchored at the point the press started on.
 pub(crate) const BTN_MIDDLE: u32 = 0x112;
 /// Max shm buffers kept per output: the compositor may still hold the previous one.
@@ -601,6 +603,8 @@ pub struct App {
     /// same spring the rail's blocks use.
     pub(crate) ai_hover: Option<crate::canvas::AiButton>,
     ai_hover_since: Option<Instant>,
+    /// The anchor of a mouse drag selecting AI transcript text, as a flattened transcript offset.
+    pub(crate) ai_select_anchor: Option<usize>,
     /// The keyword search, while its card is open. `None` is closed: the drawer's row and `/` open it.
     pub(crate) search: Option<Search>,
     /// When the search card opened, which is what its caret blinks from.
@@ -887,6 +891,7 @@ impl App {
             search_since: Instant::now(),
             ai_hover: None,
             ai_hover_since: None,
+            ai_select_anchor: None,
             last_text_press: None,
             last_edit_press: None,
             edit_press_selected: false,
@@ -2169,6 +2174,7 @@ impl App {
         self.ai.hide_preview();
         self.ai.focus = false;
         self.ai.pointer_captured = false;
+        self.ai_select_anchor = None;
         // The output keeps the card while it folds back out, so the way out is the way in; the input
         // line and the pointer are off it at once, and `refresh_ai` forgets it once the fold lands.
         self.ai.close_since = Some(Instant::now());
@@ -2522,6 +2528,8 @@ impl App {
             session.error = None;
             session.follow = true;
             session.repairs = 0;
+            session.selection = None;
+            session.copy_menu = None;
             session.push(crate::ai::Role::User, prompt, false);
             session.push(crate::ai::Role::Assistant, String::new(), true);
             session.input = TextBuffer::new("");

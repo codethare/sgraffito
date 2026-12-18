@@ -31,8 +31,8 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
 };
 
 use crate::app::{
-    App, BTN_LEFT, BTN_MIDDLE, Mode, PasteKind, Pasted, Tool, ToolbarAction, image_mime, log,
-    read_image, read_selection, text_mime, uri_mime, uri_path,
+    App, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Mode, PasteKind, Pasted, Tool, ToolbarAction, image_mime,
+    log, read_image, read_selection, text_mime, uri_mime, uri_path,
 };
 use crate::canvas::{
     Board, CardControl, Caret, ERASER_THRESHOLD, Palette, Rect, SELECT_HANDLE_HIT, ShapeKind,
@@ -563,6 +563,15 @@ impl KeyboardHandler for App {
             }
             return;
         }
+        // `Ctrl+C` copies a selected AI transcript slice to the compositor clipboard, whether or not
+        // the input line is focused.
+        if self.ctrl
+            && matches!(event.keysym, Keysym::c | Keysym::C)
+            && self.ai.open
+            && self.copy_ai_selection()
+        {
+            return;
+        }
         // `Ctrl+L` redraws the last answer in its next arrangement. It works whether or not the input
         // line has the keyboard: the switch is about the diagram, not about what is being typed.
         if self.ctrl && matches!(event.keysym, Keysym::l | Keysym::L) && self.ai.open {
@@ -846,6 +855,9 @@ impl PointerHandler for App {
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                     self.pointer_press(&key, x, y)
+                }
+                PointerEventKind::Press { button, .. } if button == BTN_RIGHT => {
+                    self.pointer_right_press(&key, x, y)
                 }
                 // The wheel, pressed: a pan anchored where it went down, whatever tool is armed.
                 PointerEventKind::Press { button, .. } if button == BTN_MIDDLE => {
@@ -1230,6 +1242,24 @@ impl App {
     /// it returns before the press reaches the tools.
     /// A scroll or a wheel. The two-finger swipe pans and the wheel zooms about the pointer; the
     /// document is not touched by either, because both are the view.
+    /// Copy the selected AI transcript slice to `wl-copy`; false when there is no non-empty selection.
+    fn copy_ai_selection(&mut self) -> bool {
+        let Some(text) = crate::ai::transcript_selected_text(
+            &self.ai.session().messages,
+            self.ai.session().selection,
+        ) else {
+            return false;
+        };
+        match copy_to_wl_copy(&text) {
+            Ok(()) => crate::app::log(&format!(
+                "copied {} chars from AI transcript to wl-copy",
+                text.chars().count()
+            )),
+            Err(e) => crate::app::log(&format!("wl-copy failed: {e}")),
+        }
+        true
+    }
+
     fn pointer_axis(
         &mut self,
         key: u32,
@@ -1311,6 +1341,28 @@ impl App {
         }
     }
 
+    /// Right-click on selected AI transcript text opens the copy menu; other right-clicks are ignored.
+    fn pointer_right_press(&mut self, key: &u32, x: f32, y: f32) {
+        if self.mode != Mode::Edit || !self.ai.open || self.ai.output != Some(*key) {
+            return;
+        }
+        let Some(size) = self.output_size(*key) else {
+            return;
+        };
+        let Some(toolbar) = self.outputs.get(key).map(|out| out.overlay.toolbar.clone()) else {
+            return;
+        };
+        let layout = crate::render::ai_panel_layout(size, toolbar.as_ref());
+        if !layout.log.contains(x, y) {
+            return;
+        }
+        if self.ai.session().selection.is_some_and(|(a, b)| a != b) {
+            self.ai.session_mut().copy_menu = Some([x, y]);
+            self.refresh_ai();
+            self.dirty = true;
+        }
+    }
+
     fn pointer_press(&mut self, key: &u32, x: f32, y: f32) {
         if self.mode != Mode::Edit {
             return;
@@ -1325,6 +1377,18 @@ impl App {
             let layout = crate::render::ai_panel_layout(size, toolbar.as_ref());
             if layout.panel.contains(x, y) {
                 self.ai.pointer_captured = true;
+                if let Some(at) = self.ai.session().copy_menu {
+                    let menu = crate::render::ai_copy_menu_rect(&layout, at);
+                    self.ai.session_mut().copy_menu = None;
+                    if menu.contains(x, y) {
+                        self.copy_ai_selection();
+                        self.refresh_ai();
+                        self.dirty = true;
+                        return;
+                    }
+                    self.refresh_ai();
+                    self.dirty = true;
+                }
                 if layout.close.contains(x, y) {
                     self.close_ai();
                     return;
@@ -1354,8 +1418,31 @@ impl App {
                     self.ai.focus = true;
                     let session = self.ai.session_mut();
                     session.input.cursor = session.input.text.chars().count();
+                    session.selection = None;
+                    session.copy_menu = None;
                     self.sync_text_input();
                     self.refresh_ai();
+                    return;
+                }
+                if layout.log.contains(x, y) {
+                    if self.ai.focus {
+                        self.blur_ai();
+                    }
+                    let view = self.ai.view();
+                    let scale = self
+                        .outputs
+                        .get(key)
+                        .map(|out| out.screen().scale)
+                        .unwrap_or(1.0);
+                    if let Some(offset) = self.renderer.ai_selection_at(&view, &layout, x, y, scale)
+                    {
+                        self.ai_select_anchor = Some(offset);
+                        let session = self.ai.session_mut();
+                        session.selection = Some((offset, offset));
+                        session.copy_menu = None;
+                        self.refresh_ai();
+                        self.dirty = true;
+                    }
                     return;
                 }
                 // The transcript and the card itself: the panel keeps the press, the input line loses
@@ -1363,11 +1450,25 @@ impl App {
                 if self.ai.focus {
                     self.blur_ai();
                 }
+                if self.ai.session().selection.is_some() || self.ai.session().copy_menu.is_some() {
+                    let session = self.ai.session_mut();
+                    session.selection = None;
+                    session.copy_menu = None;
+                    self.refresh_ai();
+                    self.dirty = true;
+                }
                 return;
             }
             self.ai.pointer_captured = false;
             if self.ai.focus {
                 self.blur_ai();
+            }
+            if self.ai.session().selection.is_some() || self.ai.session().copy_menu.is_some() {
+                let session = self.ai.session_mut();
+                session.selection = None;
+                session.copy_menu = None;
+                self.refresh_ai();
+                self.dirty = true;
             }
         }
         if let Some(action) = self.toolbar_hit(key, x, y) {
@@ -1508,6 +1609,30 @@ impl App {
 
     fn pointer_motion(&mut self, key: &u32, x: f32, y: f32) {
         if self.ai.pointer_captured {
+            if let Some(anchor) = self.ai_select_anchor
+                && self.ai.open
+                && self.ai.output == Some(*key)
+                && let Some(size) = self.output_size(*key)
+                && let Some(toolbar) = self.outputs.get(key).map(|out| out.overlay.toolbar.clone())
+            {
+                {
+                    let layout = crate::render::ai_panel_layout(size, toolbar.as_ref());
+                    let scale = self
+                        .outputs
+                        .get(key)
+                        .map(|out| out.screen().scale)
+                        .unwrap_or(1.0);
+                    let view = self.ai.view();
+                    if let Some(offset) = self.renderer.ai_selection_at(&view, &layout, x, y, scale)
+                    {
+                        let session = self.ai.session_mut();
+                        session.selection = Some((anchor.min(offset), anchor.max(offset)));
+                        session.copy_menu = None;
+                        self.refresh_ai();
+                        self.dirty = true;
+                    }
+                }
+            }
             return;
         }
         // The panel's controls say what they are: the input line takes an I-beam, and every button warms
@@ -1951,6 +2076,17 @@ impl App {
         self.set_toolbar_pressed(None);
         if self.ai.pointer_captured {
             self.ai.pointer_captured = false;
+            if self.ai_select_anchor.take().is_some() {
+                {
+                    let session = self.ai.session_mut();
+                    if session.selection.is_some_and(|(a, b)| a == b) {
+                        session.selection = None;
+                    }
+                    session.copy_menu = None;
+                }
+                self.refresh_ai();
+                self.dirty = true;
+            }
             return;
         }
         let tool = self.tool;

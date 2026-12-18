@@ -2511,6 +2511,83 @@ impl Renderer {
         Some(self.prepare_text(text, &item, screen, Some(wrap), Markup::Raw))
     }
 
+    /// The flattened transcript character offset under a screen point in the AI log, for mouse
+    /// selection and drag updates. A point outside the bubbles clamps to the nearest end; `scale` is
+    /// the output's device scale, which is what the cached text layout was shaped at.
+    pub fn ai_selection_at(
+        &mut self,
+        view: &AiView,
+        layout: &AiPanelLayout,
+        x: f32,
+        y: f32,
+        scale: f32,
+    ) -> Option<usize> {
+        if view.messages.is_empty() {
+            return None;
+        }
+        let wrap = ai_bubble_wrap(layout.log.w);
+        let mut bubbles = Vec::new();
+        let mut top = layout.log.y + AI_LOG_INSET - view.scroll;
+        let mut flat_at = 0usize;
+        for (index, message) in view.messages.iter().enumerate() {
+            let mut display = message.text.clone();
+            if message.streaming {
+                display.push('\u{258d}');
+            }
+            let (natural, text_h) = self.ai_measure(index, &display, wrap);
+            let bubble_w = natural.min(wrap) + 2.0 * AI_BUBBLE_PAD;
+            let bubble = Rect {
+                x: if message.user {
+                    layout.log.x + layout.log.w - bubble_w
+                } else {
+                    layout.log.x
+                },
+                y: top,
+                w: bubble_w,
+                h: text_h + 2.0 * AI_BUBBLE_PAD,
+            };
+            let chars = message.text.chars().count();
+            bubbles.push((index, bubble, flat_at, chars, display));
+            flat_at += chars + 1;
+            top += bubble.h + AI_MESSAGE_GAP;
+        }
+        let (index, bubble, flat_at, chars, display) = bubbles
+            .iter()
+            .min_by(|a, b| {
+                let dist = |rect: Rect| {
+                    if y < rect.y {
+                        rect.y - y
+                    } else if y > rect.y + rect.h {
+                        y - (rect.y + rect.h)
+                    } else {
+                        0.0
+                    }
+                };
+                dist(a.1)
+                    .partial_cmp(&dist(b.1))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .cloned()?;
+        let (natural, _) = self.ai_measure(index, &display, wrap);
+        let bubble_w = natural.min(wrap) + 2.0 * AI_BUBBLE_PAD;
+        let bubble = Rect {
+            w: bubble_w,
+            ..bubble
+        };
+        let local_x = (x - (bubble.x + AI_BUBBLE_PAD)) * scale;
+        let clamped_y = y.clamp(
+            bubble.y + AI_BUBBLE_PAD,
+            bubble.y + bubble.h - AI_BUBBLE_PAD,
+        );
+        let local_y = (clamped_y - (bubble.y + AI_BUBBLE_PAD)) * scale;
+        let Some(prepared) = self.ai_layout(index, &display, wrap, scale) else {
+            return Some(flat_at);
+        };
+        let offset = char_at_point(&prepared, &display, local_x, local_y).min(chars);
+        self.store_ai_layout(index, &display, wrap, scale, prepared);
+        Some(flat_at + offset)
+    }
+
     fn store_ai_layout(
         &mut self,
         index: usize,
@@ -2691,6 +2768,10 @@ impl Renderer {
         // The transcript, clipped to its window: it scrolls under the header and the input line.
         let wrap = ai_bubble_wrap(layout.log.w);
         let mut y = layout.log.y + AI_LOG_INSET - view.scroll;
+        let mut flat_at = 0usize;
+        let selected_range = view
+            .selection
+            .map(|(anchor, focus)| (anchor.min(focus), anchor.max(focus)));
         for (index, message) in view.messages.iter().enumerate() {
             let mut display = message.text.clone();
             if message.streaming {
@@ -2698,6 +2779,15 @@ impl Renderer {
                 // parsed for a diagram.
                 display.push('\u{258d}');
             }
+            let text_chars = message.text.chars().count();
+            let message_start = flat_at;
+            let message_end = message_start + text_chars;
+            flat_at = message_end + 1;
+            let local_selection = selected_range.and_then(|(start, end)| {
+                let from = start.max(message_start);
+                let to = end.min(message_end);
+                (from < to).then(|| (from - message_start, to - message_start))
+            });
             // One measurement per message, shared with the height above and reused across frames.
             let (natural, text_h) = self.ai_measure(index, &display, wrap);
             let bubble_w = natural.min(wrap) + 2.0 * AI_BUBBLE_PAD;
@@ -2748,6 +2838,31 @@ impl Renderer {
             // The shaped line is reused: a scrolling transcript must not re-shape its own text on every
             // frame, which is what made the panel cost more than the whole rail.
             if let Some(mut prepared) = self.ai_layout(index, &display, wrap, scale) {
+                if let Some((start, end)) = local_selection {
+                    let start = char_byte(&display, start);
+                    let end = char_byte(&display, end);
+                    let accent = parse_hex(TOOLBAR_ACCENT);
+                    let ink = Color::rgba(accent[0], accent[1], accent[2], 96);
+                    for span in selection_spans(&prepared, &display, start, end) {
+                        let piece = Rect {
+                            x: item.x + span.x / scale.max(0.01),
+                            y: item.y + span.y / scale.max(0.01),
+                            w: span.w / scale.max(0.01),
+                            h: span.h / scale.max(0.01),
+                        };
+                        let (visible, _) = trim_to(piece, layout.log);
+                        if visible.w > 0.0 && visible.h > 0.0 {
+                            fill(
+                                pixmap,
+                                visible.x * scale,
+                                visible.y * scale,
+                                visible.w * scale,
+                                visible.h * scale,
+                                ink,
+                            );
+                        }
+                    }
+                }
                 paint_prepared_text(
                     pixmap,
                     &mut self.font_system,
@@ -2950,6 +3065,28 @@ impl Renderer {
         );
         self.draw_text(pixmap, &button, screen, None, None, None);
         wash(pixmap, layout.send, view.hover == Some(AiButton::Send));
+        if let Some(at) = view.copy_menu
+            && view.selection.is_some_and(|(a, b)| a != b)
+        {
+            let rect = ai_copy_menu_rect(layout, at);
+            round_rect(
+                pixmap,
+                screen.ui_rect(rect),
+                AI_BUBBLE_RADIUS * scale,
+                parse_hex(TOOLBAR_PLATE_FILL),
+                Some((parse_hex(TOOLBAR_CARD_EDGE), TOOLBAR_HAIRLINE * scale)),
+            );
+            let word = self.measure_text("copy", AI_TEXT_SIZE, None).0;
+            let label = toolbar_text(
+                rect.x + (rect.w - word) / 2.0,
+                rect.y,
+                rect.h,
+                AI_TEXT_SIZE,
+                TOOLBAR_FOREGROUND,
+                "copy",
+            );
+            self.draw_text(pixmap, &label, screen, None, None, None);
+        }
     }
 
     /// The box of the retry that stands beside a failed question, if the panel shows one. One walk of the
@@ -6433,6 +6570,10 @@ const AI_VIEW_WIDTH: f32 = 42.0;
 const AI_INSET: f32 = 7.0;
 const AI_SCROLLBAR_WIDTH: f32 = 2.0;
 const AI_SCROLLBAR_MIN: f32 = 24.0;
+/// The right-click copy menu's plate, and its inset from the panel edge.
+const AI_COPY_MENU_WIDTH: f32 = 68.0;
+const AI_COPY_MENU_HEIGHT: f32 = 26.0;
+const AI_COPY_MENU_INSET: f32 = 4.0;
 
 /// `#rrggbbaa`: the card, its two bubble fills, the ink on them, and the input plate.
 const AI_PANEL_FILL: &str = "#1c1c1ce6";
@@ -6508,6 +6649,21 @@ fn strip_segments(bar: Rect, label: Option<Rect>) -> Vec<Rect> {
 /// The width a bubble's text may wrap at inside a log of `width`.
 fn ai_bubble_wrap(width: f32) -> f32 {
     ((0.78 * width).min(width) - 2.0 * AI_BUBBLE_PAD).max(1.0)
+}
+
+/// The copy menu's plate for a right-click at `at`, clamped inside the panel so it never hangs off the
+/// card. Shared by the drawing and the click that picks the copy label.
+pub fn ai_copy_menu_rect(layout: &AiPanelLayout, at: [f32; 2]) -> Rect {
+    let max_x = (layout.panel.x + layout.panel.w - AI_COPY_MENU_WIDTH - AI_COPY_MENU_INSET)
+        .max(layout.panel.x + AI_COPY_MENU_INSET);
+    let max_y = (layout.panel.y + layout.panel.h - AI_COPY_MENU_HEIGHT - AI_COPY_MENU_INSET)
+        .max(layout.panel.y + AI_COPY_MENU_INSET);
+    Rect {
+        x: at[0].clamp(layout.panel.x + AI_COPY_MENU_INSET, max_x),
+        y: (at[1] + 6.0).clamp(layout.panel.y + AI_COPY_MENU_INSET, max_y),
+        w: AI_COPY_MENU_WIDTH,
+        h: AI_COPY_MENU_HEIGHT,
+    }
 }
 
 /// Where the AI panel and its controls are on one output.
@@ -6927,6 +7083,39 @@ pub fn card_control_at(size: (f32, f32), x: f32, y: f32) -> Option<CardControl> 
         .into_iter()
         .find(|(_, rect)| rect.contains(x, y))
         .map(|(control, _)| control)
+}
+
+/// Byte offset of a character index in `text`.
+fn char_byte(text: &str, index: usize) -> usize {
+    text.char_indices()
+        .nth(index)
+        .map(|(byte, _)| byte)
+        .unwrap_or(text.len())
+}
+
+/// The character offset nearest a point in a shaped layout, in the layout's own pixels relative to
+/// its origin.
+fn char_at_point(prepared: &PreparedText, text: &str, local_x: f32, local_y: f32) -> usize {
+    let mut best = (0usize, f32::INFINITY);
+    let mut byte = 0usize;
+    let mut chars = 0usize;
+    loop {
+        let caret = caret_geometry(prepared, byte, 0);
+        let cy = caret.top + caret.height * 0.5;
+        let dx = local_x - caret.x;
+        let dy = local_y - cy;
+        let distance = dx * dx + dy * dy;
+        if distance < best.1 {
+            best = (chars, distance);
+        }
+        if byte >= text.len() {
+            break;
+        }
+        let next = text[byte..].chars().next().unwrap();
+        byte += next.len_utf8();
+        chars += 1;
+    }
+    best.0
 }
 
 /// The visual spans of a selected byte range in a shaped layout, relative to the text's origin.
@@ -10049,6 +10238,71 @@ mod tests {
         // different raster.
         assert!(!key(Backdrop::Black).eq(&key(Backdrop::Transparent)));
         assert!(key(Backdrop::Black).eq(&key(Backdrop::Black)));
+    }
+
+    #[test]
+    fn ai_transcript_selection_maps_clicks_and_clamps_the_copy_menu() {
+        let mut renderer = Renderer::new();
+        let view = AiView {
+            messages: vec![
+                crate::canvas::AiMessageView {
+                    user: false,
+                    repair: false,
+                    text: "hello".into(),
+                    streaming: false,
+                },
+                crate::canvas::AiMessageView {
+                    user: true,
+                    repair: false,
+                    text: "buy milk".into(),
+                    streaming: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let layout = ai_panel_layout((900.0, 700.0), None);
+        let wrap = ai_bubble_wrap(layout.log.w);
+        let (natural, text_h) = renderer.ai_measure(0, "hello", wrap);
+        let bubble = Rect {
+            x: layout.log.x,
+            y: layout.log.y + AI_LOG_INSET,
+            w: natural.min(wrap) + 2.0 * AI_BUBBLE_PAD,
+            h: text_h + 2.0 * AI_BUBBLE_PAD,
+        };
+        let end = renderer
+            .ai_selection_at(
+                &view,
+                &layout,
+                bubble.x + AI_BUBBLE_PAD + natural,
+                bubble.y + AI_BUBBLE_PAD + text_h / 2.0,
+                1.0,
+            )
+            .expect("a point in the first bubble");
+        assert_eq!(end, 5, "the end of the first message");
+        let (natural2, text_h2) = renderer.ai_measure(1, "buy milk", wrap);
+        let bubble2 = Rect {
+            x: layout.log.x + layout.log.w - (natural2.min(wrap) + 2.0 * AI_BUBBLE_PAD),
+            y: bubble.y + bubble.h + AI_MESSAGE_GAP,
+            w: natural2.min(wrap) + 2.0 * AI_BUBBLE_PAD,
+            h: text_h2 + 2.0 * AI_BUBBLE_PAD,
+        };
+        let second = renderer
+            .ai_selection_at(
+                &view,
+                &layout,
+                bubble2.x + AI_BUBBLE_PAD + natural2,
+                bubble2.y + AI_BUBBLE_PAD + text_h2 / 2.0,
+                1.0,
+            )
+            .expect("a point in the second bubble");
+        assert_eq!(
+            second,
+            6 + 8,
+            "the end of the second message after the separator"
+        );
+        let menu = ai_copy_menu_rect(&layout, [layout.panel.x + 2000.0, layout.panel.y + 2000.0]);
+        assert!(layout.panel.contains(menu.x, menu.y));
+        assert!(layout.panel.contains(menu.x + menu.w, menu.y + menu.h));
     }
 
     /// The caret of a wrapped layout: the offset of each line's own text has to land on that line, or
