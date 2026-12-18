@@ -38,4 +38,9 @@ undo entry (ADR 0011). View switches stay pinned to the requested arrangement an
 **Consequences**: `crossings_of` and `piercings_of` are wrappers over the `_involving` variants, Patch
 planning clones and lands each candidate to score it, new diagrams re-check `bend_clear`'s output before
 returning, and refusal messages name the piercing/crossing counts. ADR 0010's clean-first rule now covers
-Patch and added edges as well.
+Patch and added edges as well. A bound connector whose shapes a Patch moves takes the arrangement's route
+for its endpoints — the layout's interior vertices and leave/arrive directions, translated with the
+arrangement; a connector with no layout edge for its pair drops its stale vertices so it can be re-bent as
+a chord. Leaving the old arrangement's channel bends in place made the moved connector wander through the
+new boxes and across its neighbours, so every selection rearrangement of a routed diagram failed through
+the repair loop.

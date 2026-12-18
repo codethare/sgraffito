@@ -609,3 +609,136 @@ fn a_patch_over_a_huge_persisted_box_is_planned_or_refused_without_panicking() {
         Err(why) => assert!(!why.is_empty(), "a refusal must say why"),
     }
 }
+
+/// A diagram the AI drew has routed connectors: their interior vertices are the layout's channel bends and
+/// arcs, not user-drawn bends. Rearranging the shapes of that diagram moves the connectors' shapes, so
+/// their old interior vertices no longer describe a route between them — reusing them makes every edge cut
+/// through the new boxes and through each other, and the arrangement is refused after two repair rounds.
+#[test]
+fn a_rearrangement_of_a_routed_diagram_keeps_its_routes_clean() {
+    use sgraffito::ai::{Dir, MapKind, MindNode, crossings_of, layout_mindmap, piercings_of};
+    fn leaf(text: &str) -> MindNode {
+        MindNode {
+            text: text.into(),
+            children: Vec::new(),
+        }
+    }
+    fn branch(index: usize) -> MindNode {
+        MindNode {
+            text: format!("Branch {index}"),
+            children: (0..3).map(|c| leaf(&format!("Leaf {index}.{c}"))).collect(),
+        }
+    }
+    let tree = MindNode {
+        text: "Root".into(),
+        children: (0..3).map(branch).collect(),
+    };
+    let mut measure = |text: &str, size: f32, wrap: Option<f32>| {
+        let natural = text.chars().count() as f32 * size * 0.6;
+        let lines = match wrap {
+            Some(width) if width > 0.0 => (natural / width).ceil().max(1.0),
+            _ => 1.0,
+        };
+        (natural, lines * size * 1.2)
+    };
+    let board = layout_mindmap(
+        MapKind::Grid,
+        &tree,
+        [200.0, 400.0],
+        900.0,
+        "#e01b24",
+        &mut measure,
+    );
+    let lines: Vec<&Shape> = board
+        .shapes
+        .iter()
+        .filter(|s| !s.kind.is_closed())
+        .collect();
+    assert!(!lines.is_empty());
+    assert!(
+        lines.iter().any(|line| !line.points.is_empty()),
+        "a table's edges are routed polylines, not bare chords"
+    );
+    // Read the diagram back as the patch reply the model returns: nodes named by their ids in the
+    // manifest, edges as the tree the layout drew.
+    let mut children: Vec<(u64, u64)> = Vec::new();
+    for line in &lines {
+        let (Some(a), Some(b)) = (line.attach[0], line.attach[1]) else {
+            continue;
+        };
+        children.push((a.shape, b.shape));
+    }
+    let has_parent: Vec<u64> = children.iter().map(|(_, child)| *child).collect();
+    let root = board
+        .shapes
+        .iter()
+        .filter(|s| s.kind.is_closed())
+        .map(|s| s.id)
+        .find(|id| !has_parent.contains(id))
+        .expect("a root node");
+    fn named(board: &Board, id: u64) -> String {
+        let label = board
+            .bound_text(id)
+            .map(|t| t.text.clone())
+            .unwrap_or_default();
+        format!("#{id} {label}")
+    }
+    fn build(board: &Board, children: &[(u64, u64)], id: u64, seen: &mut Vec<u64>) -> MindNode {
+        seen.push(id);
+        let next: Vec<u64> = children
+            .iter()
+            .filter(|(parent, child)| *parent == id && !seen.contains(child))
+            .map(|(_, child)| *child)
+            .collect();
+        let kids: Vec<MindNode> = next
+            .into_iter()
+            .map(|child| build(board, children, child, seen))
+            .collect();
+        MindNode {
+            text: named(board, id),
+            children: kids,
+        }
+    }
+    let mut seen = Vec::new();
+    let reply = build(&board, &children, root, &mut seen);
+    let ids: Vec<ItemId> = (0..board.shapes.len()).map(ItemId::Shape).collect();
+    let manifest = Manifest::of(&board, &ids);
+    let frame = (0..board.shapes.len())
+        .filter_map(|i| item_bounds(&board, ItemId::Shape(i)))
+        .reduce(|a, b| a.union(b))
+        .expect("a diagram box")
+        .grown(10.0);
+    let mut measure = |text: &str, size: f32, wrap: Option<f32>| {
+        let natural = text.chars().count() as f32 * size * 0.6;
+        let lines = match wrap {
+            Some(width) if width > 0.0 => (natural / width).ceil().max(1.0),
+            _ => 1.0,
+        };
+        (natural, lines * size * 1.2)
+    };
+    let patch = sgraffito::patch::plan(&reply, &manifest, &board, frame, None, &mut measure)
+        .expect("a clean rearrangement of a routed diagram must plan");
+    let (after, _skip) = sgraffito::patch::preview(&board, &patch);
+    assert_eq!(
+        piercings_of(&after),
+        0,
+        "the moved connectors pierce shapes"
+    );
+    assert_eq!(
+        crossings_of(&after),
+        0,
+        "the moved connectors cross each other"
+    );
+    // The connectors kept their attachments; only their routes changed.
+    for line in lines {
+        let after_line = after
+            .shapes
+            .iter()
+            .find(|s| s.id == line.id)
+            .expect("the connector is still there");
+        let was: [Option<u64>; 2] = line.attach.map(|a| a.map(|a| a.shape));
+        let now: [Option<u64>; 2] = after_line.attach.map(|a| a.map(|a| a.shape));
+        assert_eq!(now, was, "a connector was detached");
+    }
+    let _ = (MapKind::Grid, Dir::Right, leaf);
+}

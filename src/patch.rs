@@ -9,6 +9,8 @@
 //! stay where the rest of the program expects them; an addition is the only thing that gets an id, and it gets
 //! a fresh one from the board (ADR 0009).
 
+use std::collections::HashMap;
+
 use crate::ai::{self, MindNode, TextMeasure};
 use crate::canvas::{Board, ItemId, Rect, SPACE_GAP, Shape, TextItem};
 
@@ -156,9 +158,32 @@ pub struct Patch {
     /// The elements the reply adds, already sized, in the order they were written; a child may follow its
     /// parent, which is what lets an addition hang from another addition.
     pub adds: Vec<Added>,
+    /// Connectors whose shapes the patch moves, with the route the new arrangement gives them: the
+    /// layout's interior vertices and the attachment directions at the two ends. A bound connector's
+    /// stored vertices belong to the old arrangement, so leaving them behind would draw every edge
+    /// through the new boxes and across each other; an empty vertex list means a fresh straight chord
+    /// (bent clear by [`land`] if it hits a box).
+    pub reroutes: Vec<Reroute>,
     /// Where the result stands, so a caller can tell how far the answer reached.
     pub bounds: Rect,
 }
+
+/// One connector's new route as an arrangement chose it, keyed by the connector's shape id.
+///
+/// `points` are the interior vertices (translated with the arrangement); `at` are the leave/arrive
+/// directions at the two attached ends, when the arrangement has them. The attachments' target shapes are
+/// never carried: a patch moves shapes, it does not rebind connectors.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Reroute {
+    pub id: u64,
+    pub points: Vec<[f32; 2]>,
+    pub at: [Option<[f32; 2]>; 2],
+}
+
+/// One layout edge's route: its interior vertices and the directions it leaves and arrives by.
+type LaidRoute = (Vec<[f32; 2]>, [f32; 2], [f32; 2]);
+/// A connector's route chosen for it: translated interior vertices and optional attachment directions.
+type PlannedRoute = (Vec<[f32; 2]>, [Option<[f32; 2]>; 2]);
 
 /// One element a reply adds: the shape and label the layout placed, and the line that hangs it from its
 /// parent.
@@ -180,6 +205,7 @@ impl Patch {
             .all(|(_, d)| d[0].abs() < 0.01 && d[1].abs() < 0.01)
             && self.labels.is_empty()
             && self.adds.is_empty()
+            && self.reroutes.is_empty()
     }
 }
 
@@ -294,6 +320,8 @@ fn plan_with_kinds(
         );
         let mut moves = Vec::with_capacity(named.len());
         let mut placed_real: Vec<(u64, Rect, [f32; 2])> = Vec::new();
+        let mut laid_ids: HashMap<u64, u64> = HashMap::new();
+        let mut laid_centres: HashMap<u64, [f32; 2]> = HashMap::new();
         let mut complete = true;
         // The node's text is what carries the marker; the shape it labels is where its centre goes.
         for text in &laid.texts {
@@ -311,6 +339,10 @@ fn plan_with_kinds(
             // The layout adds a node's padding around the measured size, so its box is wider than the
             // element. The element keeps its own size and only its centre travels.
             let centre = [laid_box.x + laid_box.w / 2.0, laid_box.y + laid_box.h / 2.0];
+            laid_centres.insert(id, centre);
+            if let Some(container) = text.container {
+                laid_ids.insert(container, id);
+            }
             let current = board
                 .shape_index_by_id(id)
                 .and_then(|index| crate::canvas::item_bounds(board, ItemId::Shape(index)));
@@ -333,6 +365,10 @@ fn plan_with_kinds(
         // spacing is ours: spread the placed elements until their real boxes clear each other.
         untangle(&mut placed_real, &line_pairs(board));
         spread(&mut placed_real, PATCH_CLEARANCE);
+        let placed_centres: HashMap<u64, [f32; 2]> = placed_real
+            .iter()
+            .map(|(id, _, centre)| (*id, *centre))
+            .collect();
         moves.clear();
         let mut bounds: Option<Rect> = None;
         for (id, current, centre) in &placed_real {
@@ -370,6 +406,97 @@ fn plan_with_kinds(
         }
         bounds.x += shift[0];
         bounds.y += shift[1];
+        // The layout drew its connectors along the paths between its own node centres. The patch moves the
+        // shapes to those centres, so a bound connector between the same pair can take that route; its
+        // stored interior vertices belong to the old arrangement, and leaving them behind would make the
+        // line wander through the boxes and cross the other lines at every old channel bend. A node the
+        // spread nudged off its layout slot cannot use the laid route, so its connectors take a fresh
+        // chord (bent below when it hits a box).
+        let at_layout_centre = |id: u64| {
+            laid_centres.get(&id).is_some_and(|laid_centre| {
+                placed_centres.get(&id).is_some_and(|centre| {
+                    (centre[0] - laid_centre[0]).abs() < 0.01
+                        && (centre[1] - laid_centre[1]).abs() < 0.01
+                })
+            })
+        };
+        let mut laid_routes: HashMap<(u64, u64), LaidRoute> = HashMap::new();
+        for edge in laid.shapes.iter().filter(|shape| !shape.kind.is_closed()) {
+            let (Some(leave), Some(arrive)) = (edge.attach[0], edge.attach[1]) else {
+                continue;
+            };
+            let (Some(from), Some(to)) = (laid_ids.get(&leave.shape), laid_ids.get(&arrive.shape))
+            else {
+                continue;
+            };
+            laid_routes.insert((*from, *to), (edge.points.clone(), leave.at, arrive.at));
+        }
+        let moved: Vec<u64> = moves
+            .iter()
+            .filter(|(_, delta)| delta[0].abs() > 0.01 || delta[1].abs() > 0.01)
+            .map(|(id, _)| *id)
+            .collect();
+        let shifted = |points: &[[f32; 2]]| -> Vec<[f32; 2]> {
+            points
+                .iter()
+                .map(|point| [point[0] + shift[0], point[1] + shift[1]])
+                .collect()
+        };
+        // The route the layout drew for `(a, b)`, or its reverse when the connector is bound the other way
+        // round, translated with the arrangement. `None` when either end was nudged off its layout slot.
+        let route_for = |a: u64, b: u64| -> Option<PlannedRoute> {
+            if !at_layout_centre(a) || !at_layout_centre(b) {
+                return None;
+            }
+            if let Some((points, at_a, at_b)) = laid_routes.get(&(a, b)) {
+                return Some((shifted(points), [Some(*at_a), Some(*at_b)]));
+            }
+            laid_routes.get(&(b, a)).map(|(points, at_a, at_b)| {
+                let mut reversed: Vec<[f32; 2]> = points.iter().rev().copied().collect();
+                for point in &mut reversed {
+                    point[0] += shift[0];
+                    point[1] += shift[1];
+                }
+                (reversed, [Some(*at_b), Some(*at_a)])
+            })
+        };
+        let mut reroutes: Vec<Reroute> = Vec::new();
+        for line in board
+            .shapes
+            .iter()
+            .filter(|shape| !shape.kind.is_closed() && shape.id != 0)
+        {
+            let bound_moved = line
+                .attach
+                .iter()
+                .flatten()
+                .any(|attachment| moved.contains(&attachment.shape));
+            if !bound_moved {
+                continue;
+            }
+            let (points, at) = match (line.attach[0], line.attach[1]) {
+                (Some(a), Some(b)) => {
+                    route_for(a.shape, b.shape).unwrap_or_else(|| (Vec::new(), [None, None]))
+                }
+                _ => (Vec::new(), [None, None]),
+            };
+            let same_points = line.points.len() == points.len()
+                && line
+                    .points
+                    .iter()
+                    .zip(&points)
+                    .all(|(was, now)| was[0] == now[0] && was[1] == now[1]);
+            let same_at = line.attach.iter().zip(&at).all(|(attachment, direction)| {
+                direction.is_none_or(|direction| attachment.is_some_and(|a| a.at == direction))
+            });
+            if !same_points || !same_at {
+                reroutes.push(Reroute {
+                    id: line.id,
+                    points,
+                    at,
+                });
+            }
+        }
         let grown = frame.grown(SPACE_GAP);
         // A result that fits the frame (plus one gap) wins; when none fits, the one that overflows least.
         // How far the arrangement reaches past the frame, on whichever side reaches farthest. Each term
@@ -415,7 +542,18 @@ fn plan_with_kinds(
             );
             let edge = node.parent.and_then(|parent| {
                 let (from, to) = (centre_of(parent)?, centre_of(node.id)?);
-                Some(crate::ai::added_edge(parent, node.id, from, to, &pen))
+                let mut edge = crate::ai::added_edge(parent, node.id, from, to, &pen);
+                if let Some((points, at)) = route_for(parent, node.id) {
+                    edge.points = points;
+                    for (end, direction) in at.into_iter().enumerate() {
+                        if let (Some(direction), Some(attachment)) =
+                            (direction, edge.attach[end].as_mut())
+                        {
+                            attachment.at = direction;
+                        }
+                    }
+                }
+                Some(edge)
             });
             adding.push(Added {
                 id: node.id,
@@ -428,6 +566,7 @@ fn plan_with_kinds(
             moves,
             labels: labels.clone(),
             adds: adding,
+            reroutes,
             bounds,
         };
         // Judge the arrangement as it will land: moves, labels, added nodes and edges, followed lines and
@@ -526,6 +665,34 @@ pub fn land(board: &mut Board, patch: &Patch) -> (Option<Rect>, Vec<u64>) {
         }
         remap.push((add.id, id));
         ids.push(id);
+    }
+    // A connector whose shapes moved takes the arrangement's own route for it (interior vertices and the
+    // leave/arrive directions) before the endpoints are put back on the outlines.
+    for reroute in &patch.reroutes {
+        let Some(index) = board.shape_index_by_id(reroute.id) else {
+            continue;
+        };
+        let before = crate::canvas::item_bounds(board, ItemId::Shape(index));
+        {
+            let shape = &mut board.shapes[index];
+            if shape.kind.is_closed() {
+                continue;
+            }
+            shape.points.clone_from(&reroute.points);
+            for (end, direction) in reroute.at.iter().enumerate() {
+                if let (Some(direction), Some(attachment)) = (direction, shape.attach[end].as_mut())
+                {
+                    attachment.at = *direction;
+                }
+            }
+        }
+        if let (Some(before), Some(after)) = (
+            before,
+            crate::canvas::item_bounds(board, ItemId::Shape(index)),
+        ) {
+            let box_ = before.union(after);
+            damage = Some(damage.map_or(box_, |held| held.union(box_)));
+        }
     }
     // The connectors follow what moved and what was added; one that now cuts through a closed shape is
     // bent around it on the same arc a new diagram's edge gets.
@@ -629,6 +796,7 @@ fn same_shape_geometry(a: &Shape, b: &Shape) -> bool {
         && a.to == b.to
         && a.points == b.points
         && a.rotate == b.rotate
+        && a.attach == b.attach
 }
 
 /// The connectors bound at both ends on this board, as the two ids they join.
