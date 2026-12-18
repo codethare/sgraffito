@@ -119,6 +119,89 @@ fn the_file_key_is_the_fallback_and_a_configured_base_overrides_the_key_base() {
     );
 }
 
+#[test]
+fn the_configured_sources_win_in_order_and_use_the_go_base() {
+    let mut config = config();
+    config.ai.api_key_from_command = "  command-key  ".into();
+    config.ai.api_key_env = "API_KEYS".into();
+    config.ai.api_key = "plain-key".into();
+    let ai = resolve_with(&config, |name| match name {
+        "API_KEYS" => Some("named-key".into()),
+        "OPENCODE_GO_API_KEY" => Some("go-key".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(ai.key, "command-key");
+    assert!(
+        ai.endpoint.contains("/inference/go/"),
+        "a new-source key derives the Go base: {}",
+        ai.endpoint
+    );
+
+    config.ai.api_key_from_command.clear();
+    let ai = resolve_with(&config, |name| match name {
+        "API_KEYS" => Some("named-key".into()),
+        "OPENCODE_GO_API_KEY" => Some("go-key".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        ai.key, "named-key",
+        "the named env variable beats built-ins and plaintext"
+    );
+    assert_eq!(
+        ai.endpoint,
+        "https://opencode.ai/inference/go/openai/v1/chat/completions"
+    );
+
+    config.ai.api_key_env.clear();
+    let ai = resolve_env(&config, &[("OPENCODE_GO_API_KEY", "go-key")]).unwrap();
+    assert_eq!(ai.key, "go-key", "built-ins beat plaintext");
+}
+
+#[test]
+fn a_named_env_key_is_read_on_every_call_and_absent_falls_through() {
+    let mut config = config();
+    config.ai.api_key_env = "API_KEYS".into();
+    config.ai.api_key = "plain-key".into();
+
+    let first = resolve_with(&config, |name| {
+        (name == "API_KEYS").then_some("first-key".to_string())
+    })
+    .unwrap();
+    let second = resolve_with(&config, |name| {
+        (name == "API_KEYS").then_some("second-key".to_string())
+    })
+    .unwrap();
+    assert_eq!(first.key, "first-key");
+    assert_eq!(
+        second.key, "second-key",
+        "the named variable is read on every call"
+    );
+
+    let blank = resolve_with(&config, |name| {
+        (name == "API_KEYS").then_some("   ".to_string())
+    })
+    .unwrap();
+    assert_eq!(blank.key, "plain-key", "an empty named variable is absent");
+
+    let missing = resolve_env(&config, &[]).unwrap();
+    assert_eq!(
+        missing.key, "plain-key",
+        "a missing named variable falls through"
+    );
+}
+
+#[test]
+fn a_configured_base_overrides_the_base_a_new_source_picks() {
+    let mut config = config();
+    config.ai.api_key_from_command = "command-key".into();
+    config.ai.base_url = "https://gateway.example/v1".into();
+    let ai = resolve_env(&config, &[]).unwrap();
+    assert_eq!(ai.key, "command-key");
+    assert_eq!(ai.endpoint, "https://gateway.example/v1/chat/completions");
+}
+
 /// A base that is itself an OpenAI-compatible base — a host plus `/v1` — gets only the completions
 /// name. Doubling the path (`.../v1/openai/v1/chat/completions`) is what answers 404.
 #[test]
@@ -163,13 +246,21 @@ fn a_base_that_already_names_the_path_is_used_as_it_is() {
 #[test]
 fn nothing_to_go_on_is_an_error_that_names_the_ways_in() {
     let error = resolve_env(&config(), &[]).unwrap_err();
+    let names: Vec<&str> = error
+        .trim_start_matches("set ")
+        .split(", ")
+        .map(|part| part.trim_start_matches("or "))
+        .collect();
     for name in [
         "OPENCODE_GO_API_KEY",
         "OPENCODE_ZEN_API_KEY",
         "OPENCODE_API_KEY",
+        "[ai].api_key_env",
+        "[ai].api_key_command",
+        "[ai].api_key",
         "[ai].base_url",
     ] {
-        assert!(error.contains(name), "{error}");
+        assert!(names.contains(&name), "{name} missing from {error}");
     }
 }
 
@@ -221,13 +312,15 @@ fn an_empty_model_resolves_to_the_default() {
 fn the_key_never_reaches_a_debug_line() {
     let mut config = config();
     config.ai.api_key = "sk-secret".into();
+    config.ai.api_key_from_command = "sk-command-secret".into();
     assert!(!format!("{config:?}").contains("sk-secret"));
+    assert!(!format!("{config:?}").contains("sk-command-secret"));
     assert!(format!("{config:?}").contains("<set>"));
     let ai = resolve_env(&config, &[]).unwrap();
     assert!(!format!("{ai:?}").contains("sk-secret"));
     assert_eq!(
         format!("{:?}", AiConfig::default()),
-        "AiConfig { base_url: \"\", model: \"deepseek-v4.1-flash\", api_key: \"\", timeout: 180s }"
+        "AiConfig { base_url: \"\", model: \"deepseek-v4.1-flash\", api_key_env: \"\", api_key_from_command: \"\", api_key: \"\", timeout: 180s }"
     );
 }
 
@@ -933,6 +1026,8 @@ fn a_401_with_no_key_names_the_ways_to_supply_one() {
         "OPENCODE_GO_API_KEY",
         "OPENCODE_ZEN_API_KEY",
         "OPENCODE_API_KEY",
+        "[ai].api_key_env",
+        "[ai].api_key_command",
         "[ai].api_key",
     ] {
         assert!(message.contains(name), "{message}");

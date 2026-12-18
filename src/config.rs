@@ -7,9 +7,12 @@
 
 use std::fmt;
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -125,6 +128,8 @@ pub const DEFAULT_AI_MODEL: &str = "deepseek-v4.1-flash";
 /// The AI request's timeout unless the file says otherwise, in seconds, clamped to this range.
 pub const AI_TIMEOUT_MIN_SECS: u64 = 5;
 pub const AI_TIMEOUT_MAX_SECS: u64 = 600;
+/// How long `[ai].api_key_command` may run before the daemon kills it.
+pub const AI_KEY_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The AI panel's own settings. An empty string means "derive it": the base URL and the key come
 /// from the OpenCode environment when it has one, so a key exported once needs nothing else.
@@ -134,7 +139,12 @@ pub struct AiConfig {
     pub base_url: String,
     /// Empty is [`DEFAULT_AI_MODEL`] during resolution; the file is kept as written.
     pub model: String,
-    /// Fallback only; a key in the environment wins.
+    /// Name of the environment variable holding the key; empty means unset. Read per request.
+    pub api_key_env: String,
+    /// Key produced by `[ai].api_key_command` when the configuration loaded; empty when unset,
+    /// failed, timed out, or printed nothing.
+    pub api_key_from_command: String,
+    /// Legacy plaintext fallback only; a configured or environment key wins.
     pub api_key: String,
     pub timeout: Duration,
 }
@@ -144,6 +154,8 @@ impl Default for AiConfig {
         Self {
             base_url: String::new(),
             model: DEFAULT_AI_MODEL.to_string(),
+            api_key_env: String::new(),
+            api_key_from_command: String::new(),
             api_key: String::new(),
             timeout: Duration::from_secs(180),
         }
@@ -156,19 +168,21 @@ impl fmt::Debug for AiConfig {
         f.debug_struct("AiConfig")
             .field("base_url", &self.base_url)
             .field("model", &self.model)
-            .field("api_key", &self.api_key_status())
+            .field("api_key_env", &self.api_key_env)
+            .field(
+                "api_key_from_command",
+                &key_status(&self.api_key_from_command),
+            )
+            .field("api_key", &key_status(&self.api_key))
             .field("timeout", &self.timeout)
             .finish()
     }
 }
 
-impl AiConfig {
-    /// What `Debug` prints for the key: whether there is one, never which.
-    fn api_key_status(&self) -> &'static str {
-        if self.api_key.is_empty() { "" } else { "<set>" }
-    }
+/// What `Debug` prints for a key: whether there is one, never which.
+fn key_status(value: &str) -> &'static str {
+    if value.is_empty() { "" } else { "<set>" }
 }
-
 /// The values the daemon reads once at startup.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -257,9 +271,9 @@ pub fn load_from(path: &Path) -> Config {
     };
     let file: File = match toml::from_str(&raw) {
         Ok(file) => file,
-        Err(e) => {
+        Err(_) => {
             crate::log::write(&format!(
-                "config: {} is not valid TOML: {e}; using defaults",
+                "config: {} is not valid TOML; using defaults",
                 path.display()
             ));
             return Config::default();
@@ -329,7 +343,29 @@ pub fn load_from(path: &Path) -> Config {
         if let Some(api_key) = ai.api_key {
             config.ai.api_key = api_key.trim().to_string();
             if !config.ai.api_key.is_empty() {
-                crate::log::write("config: [ai].api_key is set; a key in the environment wins");
+                crate::log::write(
+                    "config: [ai].api_key is set; a configured or environment key wins over it",
+                );
+            }
+        }
+        if let Some(api_key_env) = ai.api_key_env {
+            config.ai.api_key_env = api_key_env.trim().to_string();
+        }
+        let command = ai.api_key_command.as_deref().map(str::trim).unwrap_or("");
+        if !command.is_empty() {
+            if !config.ai.api_key_env.is_empty() {
+                crate::log::write(
+                    "config: [ai].api_key_command and [ai].api_key_env are both set; api_key_command wins",
+                );
+            }
+            match run_key_command_with_timeout(command, AI_KEY_COMMAND_TIMEOUT) {
+                Ok(Some(key)) => config.ai.api_key_from_command = key,
+                Ok(None) => {
+                    crate::log::write("config: [ai].api_key_command printed no key; no key from it")
+                }
+                Err(reason) => crate::log::write(&format!(
+                    "config: [ai].api_key_command failed ({reason}); no key from it"
+                )),
             }
         }
         if let Some(timeout) = ai.timeout_secs {
@@ -346,6 +382,106 @@ pub fn load_from(path: &Path) -> Config {
         }
     }
     config
+}
+
+/// Open the temporary regular file that receives `[ai].api_key_command`'s stdout.
+///
+/// A file rather than a pipe: a background descendant holding the descriptor cannot delay EOF, and
+/// a large output cannot block the shell before it exits. The path is unlinked before the spawn so
+/// no directory entry names the credential; the file is mode 0600 while it exists.
+fn command_stdout_file() -> Result<(fs::File, fs::File), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let path = std::env::temp_dir().join(format!(
+            "sgraffito-key-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(writer) => {
+                let reader = match fs::File::open(&path) {
+                    Ok(reader) => reader,
+                    Err(error) => {
+                        let _ = fs::remove_file(&path);
+                        return Err(format!("could not open output: {error}"));
+                    }
+                };
+                if let Err(error) = fs::remove_file(&path) {
+                    return Err(format!("could not unlink output file: {error}"));
+                }
+                return Ok((writer, reader));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("could not create output file: {error}")),
+        }
+    }
+    Err("could not create output file".to_string())
+}
+
+/// Run `[ai].api_key_command` through `sh -c` and return its trimmed stdout.
+///
+/// `Ok(None)` is an empty or whitespace-only output; `Err` carries only a failure kind that is safe
+/// to log — never the command text, stdout or stderr.
+fn run_key_command_with_timeout(
+    command: &str,
+    timeout: Duration,
+) -> Result<Option<String>, String> {
+    let (stdout_writer, mut stdout_reader) = command_stdout_file()?;
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_writer))
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("could not start sh: {error}"))?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not wait: {error}"));
+            }
+        }
+    };
+    if !status.success() {
+        return Err(match status.code() {
+            Some(code) => format!("exit status {code}"),
+            None => "ended by a signal".to_string(),
+        });
+    }
+    let len = stdout_reader
+        .metadata()
+        .map_err(|error| format!("could not stat output: {error}"))?
+        .len();
+    let mut output = String::new();
+    let mut limited = stdout_reader.by_ref().take(len);
+    limited
+        .read_to_string(&mut output)
+        .map_err(|error| format!("could not read output: {error}"))?;
+    let key = output.trim();
+    if key.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(key.to_string()))
+    }
 }
 
 #[derive(Deserialize)]
@@ -374,6 +510,10 @@ struct AiFile {
     model: Option<String>,
     #[serde(default)]
     api_key: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    api_key_command: Option<String>,
     #[serde(default)]
     timeout_secs: Option<Number>,
 }
@@ -753,5 +893,40 @@ mod tests {
             "an invalid slot must keep the built-in default"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn the_key_command_runs_in_a_shell_and_is_bounded() {
+        let got = run_key_command_with_timeout("echo sk-$((40+2))", Duration::from_secs(1));
+        assert_eq!(got.unwrap().as_deref(), Some("sk-42"));
+        assert_eq!(
+            run_key_command_with_timeout("printf '   '", Duration::from_secs(1)).unwrap(),
+            None
+        );
+        let failed = run_key_command_with_timeout("echo sk-secret; exit 3", Duration::from_secs(1));
+        let reason = failed.unwrap_err();
+        assert!(reason.contains("exit status 3"), "{reason}");
+        assert!(!reason.contains("sk-secret"), "{reason}");
+        let started = std::time::Instant::now();
+        let timed_out = run_key_command_with_timeout("sleep 5", Duration::from_millis(100));
+        let reason = timed_out.unwrap_err();
+        assert!(reason.contains("timed out"), "{reason}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the timeout did not kill the child"
+        );
+        let started = std::time::Instant::now();
+        let background =
+            run_key_command_with_timeout("printf sk-bg; sleep 2 &", Duration::from_secs(1))
+                .unwrap();
+        assert_eq!(background.as_deref(), Some("sk-bg"));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a background child holding stdout must not delay the key"
+        );
+        let large =
+            run_key_command_with_timeout("yes x | head -c 100000", Duration::from_millis(500))
+                .unwrap()
+                .unwrap();
+        assert!(large.len() > 65_000, "large stdout was truncated");
     }
 }

@@ -175,3 +175,64 @@ fn the_ai_table_is_read_and_its_key_is_never_printed() {
 
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn the_ai_key_sources_are_read_and_the_command_output_is_trimmed() {
+    let dir = std::env::temp_dir().join(format!("sgraffito-ai-key-sources-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+
+    fs::write(
+        &path,
+        "[ai]\napi_key = \"  sk-plain  \"\napi_key_env = \"  API_KEYS  \"\napi_key_command = \"  echo sk-$((40+2))  \"\n",
+    )
+    .unwrap();
+    let config = sgraffito::config::load_from(&path);
+    assert_eq!(config.ai.api_key_env, "API_KEYS");
+    assert_eq!(
+        config.ai.api_key_from_command, "sk-42",
+        "shell command output is trimmed and runs through sh"
+    );
+    assert_eq!(config.ai.api_key, "sk-plain");
+    let printed = format!("{config:?}");
+    assert!(!printed.contains("sk-42"), "command key printed: {printed}");
+    assert!(
+        !printed.contains("sk-plain"),
+        "plaintext key printed: {printed}"
+    );
+
+    // Empty, failing and whitespace-only commands leave no command key, and plaintext survives.
+    for (command, why) in [
+        ("true", "empty output"),
+        ("exit 3", "non-zero exit"),
+        ("printf '   '", "whitespace-only output"),
+    ] {
+        fs::write(
+            &path,
+            format!("[ai]\napi_key = \"sk-plain\"\napi_key_command = {command:?}\n"),
+        )
+        .unwrap();
+        let config = sgraffito::config::load_from(&path);
+        assert_eq!(config.ai.api_key_from_command, "", "{why}");
+        assert_eq!(config.ai.api_key, "sk-plain", "{why}");
+        let printed = format!("{config:?}");
+        assert!(
+            !printed.contains("sk-"),
+            "a key was printed for {why}: {printed}"
+        );
+    }
+
+    // A command that fails after printing a key must not leak it through the config either.
+    fs::write(
+        &path,
+        "[ai]\napi_key_command = \"echo sk-command-secret; exit 1\"\n",
+    )
+    .unwrap();
+    let config = sgraffito::config::load_from(&path);
+    assert_eq!(config.ai.api_key_from_command, "");
+    let printed = format!("{config:?}");
+    assert!(!printed.contains("sk-command-secret"), "{printed}");
+
+    fs::remove_dir_all(&dir).unwrap();
+}

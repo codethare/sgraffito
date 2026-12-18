@@ -49,8 +49,9 @@ Usage:
 
 The AI panel turns a sentence into a Mermaid mind map on the board: bind `sgraffito ai`, or press
 `I` in edit mode to open it. It asks the OpenCode endpoint named by `OPENCODE_GO_API_KEY`,
-`OPENCODE_ZEN_API_KEY` or `OPENCODE_API_KEY`, or by `[ai].base_url` in the configuration file, through
-`bwrap` and `curl`. The answer is drawn while it streams and committed as ordinary shapes and text.
+`OPENCODE_ZEN_API_KEY` or `OPENCODE_API_KEY`, or by the `[ai]` key sources and `base_url` in the
+configuration file, through `bwrap` and `curl`. The answer is drawn while it streams and committed
+as ordinary shapes and text.
 
 Boards are what a drawing belongs to, so a drawing made on one screen is still there when only
 another one is connected: `sgraffito board office` before leaving the desk, and the laptop shows the

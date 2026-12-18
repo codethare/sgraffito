@@ -349,9 +349,11 @@ colors = [
 # base_url below. A base_url with no key is allowed too, for a local or already
 # authenticated gateway.
 [ai]
-base_url = ""                  # empty: derived from whichever key the environment holds
+base_url = ""                  # empty: derived from whichever key source supplies a key
 model = "deepseek-v4.1-flash"  # empty: this default
-api_key = ""                   # fallback only; a key in the environment wins
+api_key_env = ""               # environment variable read when a prompt resolves, e.g. "API_KEYS"
+api_key_command = ""           # shell command run once at startup, e.g. "cat ~/apikey-file"
+api_key = ""                   # legacy plaintext fallback; the sources above win
 timeout_secs = 180             # clamped to 5..=600
 
 # A request runs `curl` inside `bwrap`: both are runtime prerequisites, and the panel
@@ -393,12 +395,18 @@ A reply is capped before it reaches the geometry: one root, at most 80 nodes, at
 
 The arrangement itself is a rule, not a request: the answer's optional `%% sgraffito layout:` line is a **Layout hint** — the ring, a decomposition, a downward decomposition, a fishbone, a comparison or a table — and joins the arrangements the shape of the tree allows as one candidate. `Fit` ranks every candidate without giving the hint priority, so `tree` grows a column per level to the right, `tree-down` a row per level downwards, while the geometry — node boxes from the real font metrics, one column per level or one ring per depth, edges attached to node outlines — is deterministic code with no coordinates from the model. When a map is small and deep both a ring and a decomposition would read, so the cheaper clean reading is drawn; a decomposition still fits a ring, and a level of three or more siblings still fits a table, so the ring and the table are costed beside the tree it names. The choice is logged with its width, crossings and covered area.
 
-An empty `api_key` means the file supplies none, and the environment is then the only source: the
-daemon reads `OPENCODE_GO_API_KEY`, `OPENCODE_ZEN_API_KEY` and `OPENCODE_API_KEY` on every request, from
-its own environment — start it where the key is exported (`exec` from a shell, or `environment=` in the
-compositor's config), not from a launcher that does not inherit it. The request's `ai:` log line ends in
-`key set` or `key absent`, and a gateway that refuses the request for want of credentials is reported as
-`HTTP 401: … (no API key was sent: …)` rather than as a bare status.
+With neither a key nor a `base_url`, nothing is sent. The daemon reads `OPENCODE_GO_API_KEY`,
+`OPENCODE_ZEN_API_KEY` and `OPENCODE_API_KEY` whenever a prompt resolves, from its own environment —
+start it where the keys are exported (`exec` from a shell, or `environment=` in the compositor's
+config), not from a launcher that does not inherit them. `[ai].api_key_env` names one more
+environment variable read whenever a prompt resolves, so it must likewise be present in the
+daemon's environment at startup, and `[ai].api_key_command` is a shell command (`sh -c`) whose
+trimmed stdout becomes the key, run once when the daemon starts with a 5-second timeout. Precedence
+is `api_key_command`, `api_key_env`, the three `OPENCODE_*` variables, then the plaintext `api_key`;
+a source that is empty, failed or timed out counts as absent and the next one is tried. A failed
+command logs only the source and failure kind — never its text, stdout or stderr. The request's
+`ai:` log line ends in `key set` or `key absent`, and a gateway that refuses the request for want of
+credentials is reported as `HTTP 401: … (no API key was sent: …)` rather than as a bare status.
 
 The file is read once when the daemon starts.
 

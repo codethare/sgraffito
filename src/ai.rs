@@ -209,6 +209,9 @@ pub fn resolve(config: &Config) -> Result<AiSettings, String> {
 }
 
 /// The resolution rules, with the environment injected so they can be tested without touching it.
+/// The configured sources come first: `api_key_command` (resolved when the configuration loaded),
+/// then `api_key_env`; both derive the Go base. Next are the built-in `OPENCODE_*` keys, and the
+/// plaintext `api_key` is the last fallback.
 ///
 /// A specific Go or Zen key picks its own base. A generic `OPENCODE_API_KEY` is taken to be a Go key,
 /// which is the account this build is aimed at; a Zen-only user with that one variable names its base
@@ -220,17 +223,41 @@ pub fn resolve_with(
 ) -> Result<AiSettings, String> {
     let mut key = String::new();
     let mut base = String::new();
-    for (name, candidate) in [
-        ("OPENCODE_GO_API_KEY", GO_BASE),
-        ("OPENCODE_ZEN_API_KEY", ZEN_BASE),
-        ("OPENCODE_API_KEY", GO_BASE),
-    ] {
-        let value = get(name).unwrap_or_default();
-        let value = value.trim();
-        if !value.is_empty() {
-            key = value.to_string();
-            base = candidate.to_string();
-            break;
+
+    // A command key was resolved when the configuration loaded; it outranks every other source.
+    let command_key = config.ai.api_key_from_command.trim();
+    if !command_key.is_empty() {
+        key = command_key.to_string();
+        base = GO_BASE.to_string();
+    }
+    if key.is_empty() {
+        let env_name = config.ai.api_key_env.trim();
+        let named = if env_name.is_empty() {
+            None
+        } else {
+            get(env_name)
+        };
+        if let Some(value) = named {
+            let value = value.trim();
+            if !value.is_empty() {
+                key = value.to_string();
+                base = GO_BASE.to_string();
+            }
+        }
+    }
+    if key.is_empty() {
+        for (name, candidate) in [
+            ("OPENCODE_GO_API_KEY", GO_BASE),
+            ("OPENCODE_ZEN_API_KEY", ZEN_BASE),
+            ("OPENCODE_API_KEY", GO_BASE),
+        ] {
+            let value = get(name).unwrap_or_default();
+            let value = value.trim();
+            if !value.is_empty() {
+                key = value.to_string();
+                base = candidate.to_string();
+                break;
+            }
         }
     }
     let configured_key = config.ai.api_key.trim();
@@ -246,7 +273,7 @@ pub fn resolve_with(
     }
     if key.is_empty() && base.is_empty() {
         return Err(
-            "set OPENCODE_GO_API_KEY, OPENCODE_ZEN_API_KEY, OPENCODE_API_KEY, or [ai].base_url"
+            "set OPENCODE_GO_API_KEY, OPENCODE_ZEN_API_KEY, OPENCODE_API_KEY, [ai].api_key_env, [ai].api_key_command, [ai].api_key, or [ai].base_url"
                 .into(),
         );
     }
@@ -1515,7 +1542,7 @@ pub fn status_message(status: u16, body: &str, key_present: bool) -> String {
     if !key_present && matches!(status, 401 | 403) {
         message.push_str(
             " (no API key was sent: set OPENCODE_GO_API_KEY, OPENCODE_ZEN_API_KEY, \
-             OPENCODE_API_KEY, or [ai].api_key)",
+             OPENCODE_API_KEY, [ai].api_key_env, [ai].api_key_command, or [ai].api_key)",
         );
     }
     message
