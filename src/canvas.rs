@@ -58,6 +58,19 @@ pub fn stepped_size(current: f32, dir: f32, step: f32, min: f32, max: f32) -> f3
     (current + dir * step).clamp(min, max)
 }
 
+/// `value` held inside `centre - half ..= centre + half`, or `centre` when that is not a real
+/// interval. Persisted geometry is not validated: a huge or non-finite box makes the scalar clamp
+/// assert on a NaN bound, which would take the daemon down while it measures an outline or attaches
+/// a connector.
+fn clamp_span(value: f32, centre: f32, half: f32) -> f32 {
+    let (lo, hi) = (centre - half, centre + half);
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        centre
+    } else {
+        value.clamp(lo, hi)
+    }
+}
+
 /// The zoom range, and the factor one classic wheel notch applies. Multiplicative, so zooming in and
 /// back out returns to where it started.
 pub const ZOOM_MIN: f32 = 0.2;
@@ -2217,15 +2230,9 @@ impl Shape {
         if half[0] <= f32::EPSILON || half[1] <= f32::EPSILON {
             // One axis has no extent: the outline is the segment the box still spans.
             let on = if half[0] <= f32::EPSILON {
-                [
-                    centre[0],
-                    p[1].clamp(centre[1] - half[1], centre[1] + half[1]),
-                ]
+                [centre[0], clamp_span(p[1], centre[1], half[1])]
             } else {
-                [
-                    p[0].clamp(centre[0] - half[0], centre[0] + half[0]),
-                    centre[1],
-                ]
+                [clamp_span(p[0], centre[0], half[0]), centre[1]]
             };
             return Some(self.to_world(on));
         }
@@ -2299,15 +2306,9 @@ impl Shape {
         if half[0] <= f32::EPSILON || half[1] <= f32::EPSILON {
             // Collapsed along one axis: the outline is a segment, so aim along its length.
             return if half[0] <= f32::EPSILON {
-                [
-                    centre[0],
-                    (centre[1] + d[1]).clamp(centre[1] - half[1], centre[1] + half[1]),
-                ]
+                [centre[0], clamp_span(centre[1] + d[1], centre[1], half[1])]
             } else {
-                [
-                    (centre[0] + d[0]).clamp(centre[0] - half[0], centre[0] + half[0]),
-                    centre[1],
-                ]
+                [clamp_span(centre[0] + d[0], centre[0], half[0]), centre[1]]
             };
         }
         // A rounded rectangle is its own smaller rectangle grown by the corner radius, so the ray leaves it

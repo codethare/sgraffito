@@ -538,3 +538,74 @@ fn a_patch_bend_is_an_arc_not_right_angles() {
         line.points
     );
 }
+
+/// A persisted colour is not validated when the board loads. An addition that inherits one from its
+/// parent must still come out with a plain `#rrggbbaa` fill: slicing a colour string at its sixth byte
+/// panicked the daemon the moment the reply created a node.
+#[test]
+fn an_addition_inherits_a_persisted_colour_of_any_shape() {
+    let mut board = board(vec![shape(1, ShapeKind::Rect, [0.0, 0.0], [80.0, 60.0])]);
+    board.shapes[0].color = "#12345é".to_string();
+    let manifest = Manifest::of(&board, &[ItemId::Shape(0)]);
+    let parsed = sgraffito::ai::parse_diagram("mindmap\n  #1 Root\n    New").expect("parses");
+    let mut measure = |_: &str, _: f32, _: Option<f32>| (80.0f32, 60.0f32);
+    let frame = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 200.0,
+        h: 100.0,
+    };
+    let patch = sgraffito::patch::plan(&parsed.tree, &manifest, &board, frame, None, &mut measure)
+        .expect("a patch");
+    let added = patch.adds.first().expect("the bare node is added");
+    let fill = added.shape.fill.as_deref().expect("depth 1 carries a fill");
+    assert!(
+        fill.len() == 9
+            && fill.starts_with('#')
+            && fill[1..].chars().all(|c| c.is_ascii_hexdigit()),
+        "the fill is not a hex colour: {fill:?}"
+    );
+}
+
+/// A box persisted with an extreme extent reaches the outline and attachment math during a patch.
+/// Those clamps only accept a real interval; a NaN bound used to panic the daemon. Planning over the
+/// board either lands a patch with finite numbers or refuses in words, never crashes.
+#[test]
+fn a_patch_over_a_huge_persisted_box_is_planned_or_refused_without_panicking() {
+    let mut shapes = vec![shape(1, ShapeKind::Rect, [0.0, 0.0], [100.0, 3.0e38])];
+    for i in 2..=7u64 {
+        let x = i as f32 * 200.0;
+        shapes.push(shape(i, ShapeKind::Rect, [x, 0.0], [x + 80.0, 60.0]));
+    }
+    let board = board(shapes);
+    let ids: Vec<ItemId> = (0..7).map(ItemId::Shape).collect();
+    let manifest = Manifest::of(&board, &ids);
+    let reply = "mindmap\n  #1 R\n    #2 C\n    #3 C\n    #4 C\n    #5 C\n    #6 C\n    #7 C\n";
+    let parsed = sgraffito::ai::parse_diagram(reply).expect("parses");
+    let frame = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1400.0,
+        h: 3.0e38,
+    };
+    let mut measure = |_: &str, _: f32, _: Option<f32>| (80.0f32, 60.0f32);
+    match sgraffito::patch::plan(&parsed.tree, &manifest, &board, frame, None, &mut measure) {
+        Ok(patch) => {
+            assert!(
+                patch.bounds.x.is_finite()
+                    && patch.bounds.y.is_finite()
+                    && patch.bounds.w.is_finite()
+                    && patch.bounds.h.is_finite(),
+                "the plan carries a non-finite bound: {:?}",
+                patch.bounds
+            );
+            for (id, delta) in &patch.moves {
+                assert!(
+                    delta[0].is_finite() && delta[1].is_finite(),
+                    "shape {id} was moved to a non-finite delta {delta:?}"
+                );
+            }
+        }
+        Err(why) => assert!(!why.is_empty(), "a refusal must say why"),
+    }
+}

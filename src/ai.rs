@@ -3609,9 +3609,8 @@ fn assemble_routed(
 
 /// `#rrggbb` at `alpha` of its strength; a colour that already carries an alpha keeps its own hue.
 fn at_alpha(color: &str, alpha: u8) -> String {
-    let hex = color.trim_start_matches('#');
-    let rgb = &hex[..hex.len().min(6)];
-    format!("#{rgb}{alpha:02x}")
+    let [r, g, b, _] = crate::canvas::parse_hex(color);
+    format!("#{r:02x}{g:02x}{b:02x}{alpha:02x}")
 }
 
 /// One connector, through its bend points. The first and last segments are what the attachments aim
