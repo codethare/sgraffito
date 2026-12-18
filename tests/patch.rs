@@ -433,6 +433,168 @@ fn a_reply_that_adds_a_node_lands_it_on_the_board() {
 }
 
 #[test]
+fn adding_several_nodes_attaches_each_line_to_its_own_element() {
+    let mut board = board(vec![shape(1, ShapeKind::Rect, [0.0, 0.0], [80.0, 60.0])]);
+    board.texts.push(label(1, "Root", 0.0, 0.0));
+    let manifest = Manifest::of(&board, &[ItemId::Shape(0)]);
+    let reply = "mindmap\n  #1 Root\n    One\n    Two\n    Three\n";
+    let parsed = sgraffito::ai::parse_diagram(reply).expect("parses");
+    let frame = item_bounds(&board, ItemId::Shape(0))
+        .expect("box")
+        .grown(200.0);
+    let mut measure = |_: &str, _: f32, _: Option<f32>| (60.0f32, 30.0f32);
+    let patch = sgraffito::patch::plan(&parsed.tree, &manifest, &board, frame, None, &mut measure)
+        .expect("the additions must arrange");
+    let bounds = patch.bounds.grown(0.05);
+    for add in &patch.adds {
+        for corner in [add.shape.from, add.shape.to] {
+            assert!(
+                bounds.contains(corner[0], corner[1]),
+                "an added node stands outside the planned bounds at {corner:?}: {:?}",
+                patch.bounds
+            );
+        }
+    }
+    let (_damage, added) = sgraffito::patch::land(&mut board, &patch);
+    assert_eq!(added.len(), 3);
+    for id in &added {
+        let text = board.bound_text(*id).expect("an added label").text.clone();
+        let line = board
+            .shapes
+            .iter()
+            .filter(|shape| !shape.kind.is_closed())
+            .find(|shape| shape.attach[1].is_some_and(|attachment| attachment.shape == *id))
+            .unwrap_or_else(|| panic!("no line reaches the added element {id} ({text})"));
+        assert_eq!(line.attach[0].map(|attachment| attachment.shape), Some(1));
+        assert!(
+            board
+                .shapes
+                .iter()
+                .any(|shape| shape.id == *id && shape.kind.is_closed()),
+            "the line's child end must name a closed added element, not another line"
+        );
+    }
+}
+
+/// A selection-scope reply that adds nodes to a routed diagram used to fail its own cleanliness check:
+/// every addition after the first had its line pointed at the previous addition's edge id, which made the
+/// arrangement cross itself and sent the request through the repair loop.
+#[test]
+fn adding_nodes_to_a_routed_selection_plans_without_crossing() {
+    use sgraffito::ai::{MapKind, MindNode, crossings_of, layout_mindmap, piercings_of};
+    fn leaf(text: &str) -> MindNode {
+        MindNode {
+            text: text.into(),
+            children: Vec::new(),
+        }
+    }
+    let tree = MindNode {
+        text: "Root".into(),
+        children: (0..3)
+            .map(|i| MindNode {
+                text: format!("Branch {i}"),
+                children: (0..3).map(|c| leaf(&format!("Leaf {i}.{c}"))).collect(),
+            })
+            .collect(),
+    };
+    let mut measure = |text: &str, size: f32, wrap: Option<f32>| {
+        let natural = text.chars().count() as f32 * size * 0.6;
+        let lines = match wrap {
+            Some(width) if width > 0.0 => (natural / width).ceil().max(1.0),
+            _ => 1.0,
+        };
+        (natural, lines * size * 1.2)
+    };
+    let board = layout_mindmap(
+        MapKind::Grid,
+        &tree,
+        [200.0, 300.0],
+        900.0,
+        "#e01b24",
+        &mut measure,
+    );
+    // Read the routed diagram back as a patch reply naming its own elements.
+    let mut children = Vec::new();
+    for line in board.shapes.iter().filter(|s| !s.kind.is_closed()) {
+        if let (Some(a), Some(b)) = (line.attach[0], line.attach[1]) {
+            children.push((a.shape, b.shape));
+        }
+    }
+    let has_parent: Vec<u64> = children.iter().map(|(_, child)| *child).collect();
+    let root = board
+        .shapes
+        .iter()
+        .filter(|s| s.kind.is_closed())
+        .map(|s| s.id)
+        .find(|id| !has_parent.contains(id))
+        .expect("a root");
+    fn named(board: &Board, id: u64) -> String {
+        let label = board
+            .bound_text(id)
+            .map(|t| t.text.clone())
+            .unwrap_or_default();
+        format!("#{id} {label}")
+    }
+    fn build(board: &Board, children: &[(u64, u64)], id: u64, seen: &mut Vec<u64>) -> MindNode {
+        seen.push(id);
+        let next: Vec<u64> = children
+            .iter()
+            .filter(|(parent, child)| *parent == id && !seen.contains(child))
+            .map(|(_, child)| *child)
+            .collect();
+        let kids = next
+            .into_iter()
+            .map(|child| build(board, children, child, seen))
+            .collect();
+        MindNode {
+            text: named(board, id),
+            children: kids,
+        }
+    }
+    let mut seen = Vec::new();
+    let mut reply = build(&board, &children, root, &mut seen);
+    // The assistant adds four nodes to the selected branches.
+    for i in 0..4 {
+        let at = i % reply.children.len();
+        reply.children[at].children.push(leaf(&format!("New {i}")));
+    }
+    let ids: Vec<ItemId> = (0..board.shapes.len()).map(ItemId::Shape).collect();
+    let manifest = Manifest::of(&board, &ids);
+    let frame = (0..board.shapes.len())
+        .filter_map(|i| item_bounds(&board, ItemId::Shape(i)))
+        .reduce(|a, b| a.union(b))
+        .expect("a frame")
+        .grown(10.0);
+    let patch = sgraffito::patch::plan(
+        &reply,
+        &manifest,
+        &board,
+        frame,
+        Some(MapKind::Grid),
+        &mut measure,
+    )
+    .expect("adding nodes to the selection must arrange");
+    assert_eq!(patch.adds.len(), 4);
+    let bounds = patch.bounds.grown(0.05);
+    for add in &patch.adds {
+        for corner in [add.shape.from, add.shape.to] {
+            assert!(
+                bounds.contains(corner[0], corner[1]),
+                "an added node stands outside the planned bounds at {corner:?}: {:?}",
+                patch.bounds
+            );
+        }
+    }
+    let (after, _skip) = sgraffito::patch::preview(&board, &patch);
+    assert_eq!(piercings_of(&after), 0);
+    assert_eq!(crossings_of(&after), 0);
+    for add in &patch.adds {
+        let line = add.edge.as_ref().expect("a line to the parent");
+        assert!(line.attach[1].is_some_and(|a| a.shape == add.id));
+    }
+}
+
+#[test]
 fn a_landed_patch_bends_a_connector_around_a_box_it_now_cuts_through() {
     let mut board = board(vec![
         shape(1, ShapeKind::Rect, [0.0, 0.0], [80.0, 60.0]),

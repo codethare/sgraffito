@@ -365,10 +365,6 @@ fn plan_with_kinds(
         // spacing is ours: spread the placed elements until their real boxes clear each other.
         untangle(&mut placed_real, &line_pairs(board));
         spread(&mut placed_real, PATCH_CLEARANCE);
-        let placed_centres: HashMap<u64, [f32; 2]> = placed_real
-            .iter()
-            .map(|(id, _, centre)| (*id, *centre))
-            .collect();
         moves.clear();
         let mut bounds: Option<Rect> = None;
         for (id, current, centre) in &placed_real {
@@ -406,6 +402,21 @@ fn plan_with_kinds(
         }
         bounds.x += shift[0];
         bounds.y += shift[1];
+        // Added nodes and the routes chosen for their lines are built from `placed_real` and the layout;
+        // both have to land where the existing shapes moved, or an added node stands at the raw layout
+        // anchor while its parent moved to the frame and the line between them sprawls across the board.
+        for (_, _, centre) in &mut placed_real {
+            centre[0] += shift[0];
+            centre[1] += shift[1];
+        }
+        for centre in laid_centres.values_mut() {
+            centre[0] += shift[0];
+            centre[1] += shift[1];
+        }
+        let placed_centres: HashMap<u64, [f32; 2]> = placed_real
+            .iter()
+            .map(|(id, _, centre)| (*id, *centre))
+            .collect();
         // The layout drew its connectors along the paths between its own node centres. The patch moves the
         // shapes to those centres, so a bound connector between the same pair can take that route; its
         // stored interior vertices belong to the old arrangement, and leaving them behind would make the
@@ -638,6 +649,9 @@ pub fn land(board: &mut Board, patch: &Patch) -> (Option<Rect>, Vec<u64>) {
     let mut ids = Vec::with_capacity(patch.adds.len());
     for add in &patch.adds {
         let id = board.next_shape_id();
+        // Map the reply's synthetic id before its line is re-pointed: the line's child end names this
+        // addition, and every later addition's line may name it as its parent too.
+        remap.push((add.id, id));
         let mut shape = add.shape.clone();
         shape.id = id;
         let shape_at = board.shapes.len();
@@ -663,7 +677,6 @@ pub fn land(board: &mut Board, patch: &Patch) -> (Option<Rect>, Vec<u64>) {
             edge.id = board.next_shape_id();
             board.shapes.push(edge);
         }
-        remap.push((add.id, id));
         ids.push(id);
     }
     // A connector whose shapes moved takes the arrangement's own route for it (interior vertices and the
@@ -1020,7 +1033,8 @@ fn mark_check(node: &MindNode, manifest: &Manifest, claimed: &mut Vec<u64>) -> R
     if let Some((id, _)) = marked_id(&node.text) {
         if !manifest.holds(id) {
             return Err(format!(
-                "the reply named element {id}, which the selection does not hold"
+                "the reply named element {id}, which the selection does not hold — use only ids from the \
+                 element list, and write an added element's label without `#<id>`"
             ));
         }
         if claimed.contains(&id) {
@@ -1321,6 +1335,7 @@ mod tests {
         .unwrap_err();
         assert!(why.contains("9"), "{why}");
         assert!(why.contains("does not hold"), "{why}");
+        assert!(why.contains("without `#<id>`"), "{why}");
     }
 
     /// `spread` exists because the layout sizes a node from a text tier, so a big element's real box can

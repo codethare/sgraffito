@@ -55,7 +55,8 @@ sentences of prose, then exactly one fenced `mermaid` block, and nothing after i
 The block must be a `mindmap` or a tree-shaped `flowchart` (one start, no node with two parents). Every
 node's text begins with `#<id> `, where the id is one of the elements listed below, followed by the label
 you want that element to show. Leave the label empty for an element that has none. Use each id at most
-once and never invent an id.
+once and never invent an id. The element list below is the only valid set: ignore any id named in
+earlier replies that is not in it.
 
 You may add an element: write the node with no marker — just its label — and it becomes a new element
 hanging from the node above it. A markerless node whose label repeats exactly one listed element renames
@@ -899,17 +900,17 @@ impl Chat {
             return Err("a request is already running".into());
         }
         let session = self.session();
+        let manifest = session.manifest.clone();
         let Some(prompt) = session
             .messages
             .iter()
             .rev()
             .find(|message| message.role != Role::Assistant)
-            .map(prompt_text)
+            .map(|message| prompt_text(message, manifest.is_some()))
         else {
             return Err("there is no prompt to send".into());
         };
         let seed = session.seed.as_ref().map(|seed| seed.text.as_str());
-        let manifest = session.manifest.clone();
         let body = request_body(
             &settings,
             &session.messages,
@@ -1075,8 +1076,9 @@ impl Chat {
 }
 
 /// What a transcript row says to the model. A repair note is the user turn that states the rejection;
-/// a user row is the prompt as typed.
-fn prompt_text(message: &Message) -> String {
+/// a user row is the prompt as typed. A patch repair repeats the marker rule, because a rejected layout
+/// makes the model add or rename a node and it tends to invent a `#<id>` instead of leaving it bare.
+fn prompt_text(message: &Message, patch: bool) -> String {
     match message.role {
         Role::User => message.text.clone(),
         Role::Repair => {
@@ -1084,10 +1086,18 @@ fn prompt_text(message: &Message) -> String {
                 .text
                 .split_once(": ")
                 .map_or(message.text.as_str(), |(_, reason)| reason);
-            format!(
-                "The previous diagram could not be drawn: {reason}. Reply with only a corrected fenced \
-                 `mermaid` block using `mindmap` or a tree-shaped `flowchart`."
-            )
+            if patch {
+                format!(
+                    "The previous arrangement could not be drawn: {reason}. Reply with only a corrected \
+                     fenced `mermaid` block; name existing elements only with `#<id>` from the element \
+                     list, and write an added element's label without a marker."
+                )
+            } else {
+                format!(
+                    "The previous diagram could not be drawn: {reason}. Reply with only a corrected fenced \
+                     `mermaid` block using `mindmap` or a tree-shaped `flowchart`."
+                )
+            }
         }
         Role::Assistant => message.text.clone(),
     }
@@ -1136,7 +1146,7 @@ fn request_body(
                 Role::User | Role::Repair => "user",
                 Role::Assistant => "assistant",
             };
-            json!({ "role": role, "content": prompt_text(message) })
+            json!({ "role": role, "content": prompt_text(message, manifest.is_some()) })
         })
         .collect();
     let mut turns = Vec::with_capacity(history.len() + 2);
@@ -5277,7 +5287,7 @@ mod tests {
             key: String::new(),
             timeout: Duration::from_secs(5),
         };
-        let prompt = prompt_text(&messages[2]);
+        let prompt = prompt_text(&messages[2], false);
         assert!(prompt.contains("exactly one root"), "{prompt}");
         let body = request_body(&settings, &messages, &prompt, None, None);
         let turns = body["messages"].as_array().unwrap();
@@ -5285,6 +5295,8 @@ mod tests {
             .iter()
             .filter_map(|turn| turn["content"].as_str())
             .collect();
+        let patch_prompt = prompt_text(&messages[2], true);
+        assert!(patch_prompt.contains("without a marker"), "{patch_prompt}");
         assert!(
             contents.iter().any(|text| text.contains("other root")),
             "{contents:?}"
