@@ -7124,6 +7124,13 @@ fn selection_spans(prepared: &PreparedText, text: &str, start: usize, end: usize
     let end = cursor_at_byte(text, end);
     let mut spans = Vec::new();
     for run in prepared.buffer.layout_runs() {
+        // `run.highlight` compares the cursors' line with the run's and counts any other line as
+        // selected (its start condition is `cursor_start.line != line_i`), so only the runs between the
+        // two cursors' lines answer to it — as cosmic-text's own editor does before drawing highlights.
+        // Walking every run painted each paragraph outside the selection whole.
+        if run.line_i < start.line || run.line_i > end.line {
+            continue;
+        }
         for (x, w) in run.highlight(start, end) {
             if w > 0.0 {
                 spans.push(Rect {
@@ -10375,6 +10382,52 @@ mod tests {
             partial[0].w < all[0].w,
             "a partial line paints less: {partial:?}"
         );
+    }
+
+    /// A selection names the paragraphs it covers, not every line of the text: cosmic-text's
+    /// `highlight` compares the cursor's line with the run's and treats a different line as selected,
+    /// so a caller that walks every run paints every other paragraph whole. Selecting a word in one
+    /// line of a bubble lit every other line of it.
+    #[test]
+    fn a_selection_paints_only_the_lines_it_names() {
+        let mut renderer = Renderer::new();
+        let screen = screen(1.0);
+        let text = "hello world\nsecond line";
+        let item = text_item(text);
+        let prepared = renderer.prepare_text(text, &item, screen, None, Markup::Raw);
+        let all = selection_spans(&prepared, text, 0, text.len());
+        assert_eq!(all.len(), 2, "one span per line: {all:?}");
+        // "second" is bytes 12..18: the second paragraph alone.
+        let second = selection_spans(&prepared, text, 12, 18);
+        assert_eq!(
+            second.len(),
+            1,
+            "selecting in the second line lit another line: {second:?}"
+        );
+        assert!(
+            (second[0].y - all[1].y).abs() < 0.01,
+            "not on the second line: {second:?}"
+        );
+        assert!(second[0].w < all[1].w, "the whole line was lit: {second:?}");
+        // And the other way round: a word in the first paragraph leaves the second unlit.
+        let first = selection_spans(&prepared, text, 0, 5);
+        assert_eq!(
+            first.len(),
+            1,
+            "selecting in the first line lit another line: {first:?}"
+        );
+        assert!(
+            first[0].w < all[0].w,
+            "the whole first line was lit: {first:?}"
+        );
+        // A range across the newline still paints both ends partially.
+        let across = selection_spans(&prepared, text, 6, 17);
+        assert_eq!(
+            across.len(),
+            2,
+            "a cross-line selection lost a line: {across:?}"
+        );
+        assert!(across[0].w < all[0].w && across[1].w < all[1].w);
     }
 
     /// A click on a wrapped visual line resolves to that line's own characters, not the last line.
