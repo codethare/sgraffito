@@ -47,6 +47,16 @@ A **Linear Element** whose end names a **Closed Shape**: that end stays on the s
 shape moves.
 _Avoid_: connector, edge, link
 
+**Attachment**:
+One end of a **Bound Line** stored as a point on a **Closed Shape**'s outline; the line follows the shape
+when it moves or is transformed.
+_Avoid_: snap, magnet
+
+**Magnet**:
+The pointer-time snap that puts a free end of a **Linear Element** on a **Closed Shape**'s outline while it
+is drawn or dragged. It acts only during that pointer gesture; an AI arrangement never uses it.
+_Avoid_: magnetic binding, snap attachment
+
 **Note**:
 A sticky note — a coloured square holding text. It has an inside, but it is not a **Shape** and no line's
 end can name it.
@@ -75,8 +85,8 @@ two ends. Counted per edge and per shape in the way; touching an outline is not 
 _Avoid_: overlap, crossing (a crossing is two edges meeting, a piercing is an edge entering a shape)
 
 **Crossing**:
-Two **Linear Elements** of one drawing passing through each other. Counted per pair, like a **Piercing**; an
-edge that only meets another at a shared node is not a crossing.
+Two **Linear Elements** of one drawing whose stored routes pass through each other. Counted per pair, like a
+**Piercing**; an edge that only meets another at a shared node is not a **Crossing**.
 _Avoid_: overlap, tangle (a tangle is what several crossings read as)
 
 **Fit**:

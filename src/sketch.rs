@@ -152,6 +152,18 @@ pub fn rounded_line(points: &[[f32; 2]], width: f32, seed: u64) -> Vec<Seg> {
     if points.len() == 2 {
         return line(points[0], points[1], width, seed);
     }
+    stroke(&curved_samples(points), width, seed)
+}
+
+/// The points of the Catmull-Rom curve `rounded_line` strokes, for a caller that needs the curve's
+/// geometry rather than its draw commands: crossing rules and hit tests can sample the ink itself.
+pub fn curved_samples(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    if points.len() < 2 {
+        return Vec::new();
+    }
+    if points.len() == 2 {
+        return points.to_vec();
+    }
     let mut samples = Vec::new();
     for index in 0..points.len() - 1 {
         let p0 = points[index.saturating_sub(1)];
@@ -166,7 +178,7 @@ pub fn rounded_line(points: &[[f32; 2]], width: f32, seed: u64) -> Vec<Seg> {
         }
     }
     samples.push(points[points.len() - 1]);
-    stroke(&samples, width, seed)
+    samples
 }
 
 /// The smooth-curve point halfway along one vertex-to-vertex segment, by arc length. Excalidraw's

@@ -282,7 +282,7 @@ fn plan_with_kinds(
             kinds
         }
     };
-    let mut best: Option<(f32, usize, usize, f32, Patch)> = None;
+    let mut best: Option<(usize, usize, bool, f32, f32, Patch)> = None;
     for kind in kinds {
         let laid = ai::layout_mindmap(
             kind,
@@ -424,35 +424,68 @@ fn plan_with_kinds(
                 edge,
             });
         }
-        let mut candidate = board.clone();
-        candidate.apply_patch(&moves, &[]);
-        candidate.sync_connectors();
-        let pierced = ai::piercings_of(&candidate);
-        let woven = crossings_at(&placed_real, &line_pairs(board));
         let patch = Patch {
             moves,
             labels: labels.clone(),
             adds: adding,
             bounds,
         };
-        if best
-            .as_ref()
-            .is_none_or(|(best_overflow, best_pierced, best_woven, best_width, _)| {
-                (overflow > 0.5, pierced, woven, overflow, bounds.w)
+        // Judge the arrangement as it will land: moves, labels, added nodes and edges, followed lines and
+        // the repair of any piercing, then the actual rendered routes of every linear element. Violations
+        // between two untouched elements are ignored so an old tangle elsewhere does not block this patch.
+        let mut candidate = board.clone();
+        land(&mut candidate, &patch);
+        let affected: Vec<bool> = candidate
+            .shapes
+            .iter()
+            .enumerate()
+            .map(|(index, shape)| match board.shapes.get(index) {
+                Some(before) => !same_shape_geometry(before, shape),
+                None => true,
+            })
+            .collect();
+        let pierced = ai::piercings_involving(&candidate, Some(&affected));
+        let crossings = ai::crossings_involving(&candidate, Some(&affected));
+        if best.as_ref().is_none_or(
+            |(best_pierced, best_crossings, best_fit, best_overflow, best_width, _)| {
+                (pierced, crossings, overflow > 0.5, overflow, bounds.w)
                     < (
-                        *best_overflow > 0.5,
                         *best_pierced,
-                        *best_woven,
+                        *best_crossings,
+                        *best_fit,
                         *best_overflow,
                         *best_width,
                     )
-            })
-        {
-            best = Some((overflow, pierced, woven, bounds.w, patch));
+            },
+        ) {
+            best = Some((
+                pierced,
+                crossings,
+                overflow > 0.5,
+                overflow,
+                bounds.w,
+                patch,
+            ));
         }
     }
-    best.map(|(_, _, _, _, patch)| patch)
-        .ok_or_else(|| "the reply's arrangement could not be placed".to_string())
+    let Some((pierced, crossings, _, _, _, patch)) = best else {
+        return Err("the reply's arrangement could not be placed".to_string());
+    };
+    if pierced > 0 || crossings > 0 {
+        let mut detail = Vec::new();
+        if pierced > 0 {
+            detail.push(format!("{pierced} pierced"));
+        }
+        if crossings > 0 {
+            detail.push(format!("{crossings} crossing(s)"));
+        }
+        return Err(format!(
+            "the reply's arrangement still crosses a shape or its own lines ({}): ask for a cleaner \
+             arrangement",
+            detail.join(", ")
+        ));
+    }
+    Ok(patch)
 }
 
 /// Put `patch` on `board`: move, relabel, and add, as the one step the app commits.
@@ -585,6 +618,17 @@ fn union(a: Rect, b: Rect) -> Rect {
         w: (a.x + a.w).max(b.x + b.w) - a.x.min(b.x),
         h: (a.y + a.h).max(b.y + b.h) - a.y.min(b.y),
     }
+}
+
+/// Whether two shapes have the same painted geometry, ignoring labels and attachment records; a Patch
+/// uses this to tell which shapes and lines it actually moved or changed.
+fn same_shape_geometry(a: &Shape, b: &Shape) -> bool {
+    a.id == b.id
+        && a.kind == b.kind
+        && a.from == b.from
+        && a.to == b.to
+        && a.points == b.points
+        && a.rotate == b.rotate
 }
 
 /// The connectors bound at both ends on this board, as the two ids they join.

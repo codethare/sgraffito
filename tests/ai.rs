@@ -9,7 +9,7 @@ use sgraffito::ai::{
     inferred_kind, layout_hint, layout_mindmap, next_view, parse_diagram, parse_mindmap,
     resolve_with, status_message, view_cycle,
 };
-use sgraffito::canvas::ShapeKind;
+use sgraffito::canvas::{Board, ShapeKind};
 use sgraffito::config::{AiConfig, Config, DEFAULT_AI_MODEL};
 
 fn config() -> Config {
@@ -1527,6 +1527,129 @@ fn a_downward_decomposition_lays_its_levels_in_rows() {
     assert!(
         rows_right.len() > 3,
         "a rightward tree stacks its rows: {rows_right:?}"
+    );
+}
+
+#[test]
+fn crossings_follow_the_stored_route_all_linear_kinds_and_shared_nodes() {
+    use sgraffito::canvas::{Attachment, Shape, ShapeKind};
+    let line =
+        |id: u64, kind: ShapeKind, from: [f32; 2], to: [f32; 2], points: Vec<[f32; 2]>| Shape {
+            file: None,
+            kind,
+            color: "#ffffff".into(),
+            width: 1.5,
+            from,
+            to,
+            rotate: 0.0,
+            id,
+            points,
+            roundness: None,
+            attach: [None, None],
+            fill: None,
+            exact: false,
+        };
+    // The chord is y=0 and misses the horizontal arrow, but the bent route goes down to y=100 and
+    // crosses it twice; a Crossing is counted per pair of edges, once.
+    let mut board = Board::default();
+    board.shapes.push(line(
+        1,
+        ShapeKind::Line,
+        [0.0, 0.0],
+        [100.0, 0.0],
+        vec![[50.0, 100.0]],
+    ));
+    board.shapes.push(line(
+        2,
+        ShapeKind::Arrow,
+        [0.0, 50.0],
+        [100.0, 50.0],
+        vec![],
+    ));
+    assert_eq!(sgraffito::ai::crossings_of(&board), 1);
+
+    // Two edges that both attach to shape 7 must not be skipped as a pair: they cross later.
+    let mut shared = Board::default();
+    let mut one = line(3, ShapeKind::Line, [0.0, 0.0], [100.0, 100.0], vec![]);
+    let mut two = line(4, ShapeKind::Line, [0.0, 100.0], [100.0, 0.0], vec![]);
+    let attachment = Some(Attachment {
+        shape: 7,
+        at: [0.0, 0.0],
+    });
+    one.attach[0] = attachment;
+    two.attach[0] = attachment;
+    shared.shapes.push(one);
+    shared.shapes.push(two);
+    assert_eq!(sgraffito::ai::crossings_of(&shared), 1);
+
+    // Meeting at a shared endpoint is not a Crossing.
+    let mut touching = Board::default();
+    touching
+        .shapes
+        .push(line(5, ShapeKind::Line, [0.0, 0.0], [50.0, 50.0], vec![]));
+    touching
+        .shapes
+        .push(line(6, ShapeKind::Line, [50.0, 50.0], [100.0, 0.0], vec![]));
+    assert_eq!(sgraffito::ai::crossings_of(&touching), 0);
+}
+
+#[test]
+fn patch_violation_counts_only_involve_the_affected_shapes() {
+    use sgraffito::canvas::{Shape, ShapeKind};
+    let rect = Shape {
+        file: None,
+        kind: ShapeKind::Rect,
+        color: "#ffffff".into(),
+        width: 2.0,
+        from: [0.0, 0.0],
+        to: [40.0, 40.0],
+        rotate: 0.0,
+        id: 1,
+        points: vec![],
+        roundness: None,
+        attach: [None, None],
+        fill: None,
+        exact: false,
+    };
+    let line = |id: u64, from: [f32; 2], to: [f32; 2]| Shape {
+        file: None,
+        kind: ShapeKind::Line,
+        color: "#ffffff".into(),
+        width: 2.0,
+        from,
+        to,
+        rotate: 0.0,
+        id,
+        points: vec![],
+        roundness: None,
+        attach: [None, None],
+        fill: None,
+        exact: false,
+    };
+    let mut board = Board::default();
+    board.shapes.push(rect);
+    board.shapes.push(line(2, [-10.0, 20.0], [50.0, 20.0]));
+    let none = [false, false];
+    let line_affected = [false, true];
+    let rect_affected = [true, false];
+    assert_eq!(sgraffito::ai::piercings_involving(&board, Some(&none)), 0);
+    assert_eq!(
+        sgraffito::ai::piercings_involving(&board, Some(&line_affected)),
+        1
+    );
+    assert_eq!(
+        sgraffito::ai::piercings_involving(&board, Some(&rect_affected)),
+        1
+    );
+    board.shapes.push(line(3, [20.0, -10.0], [20.0, 50.0]));
+    let crossing_all_affected = [false, false, true];
+    assert_eq!(
+        sgraffito::ai::crossings_involving(&board, Some(&[false, false, false])),
+        0
+    );
+    assert_eq!(
+        sgraffito::ai::crossings_involving(&board, Some(&crossing_all_affected)),
+        1
     );
 }
 

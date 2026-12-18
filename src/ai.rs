@@ -2729,9 +2729,9 @@ pub struct Choice {
     pub kind: MapKind,
     pub cost: Cost,
     pub place: Option<[f32; 2]>,
-    /// How many edge-box pairs the chosen reading drew through a shape. Counted before any bending.
+    /// How many edge-box pairs the chosen reading drew through a shape after its final routing.
     pub pierced: usize,
-    /// Edges that were bent around a box afterwards.
+    /// Edges that were bent around a box while choosing the reading.
     pub bent: usize,
 }
 
@@ -2806,7 +2806,11 @@ pub fn choose_layout(
             Some(frame) => place_at(board, tree, kind, frame, limit),
             None => board,
         };
-        let (board, place) = free_place(board, taken, limit, preferred);
+        // A piercing is repaired before the reading is judged: a layout that can bend its edge clear
+        // of a box is clean, and one whose final route still cuts through a box or crosses another
+        // edge is not.
+        let (mut board, place) = free_place(board, taken, limit, preferred);
+        let bent = bend_clear(&mut board);
         let Some(box_) = board_box(&board) else {
             continue;
         };
@@ -2832,18 +2836,13 @@ pub fn choose_layout(
                     cost,
                     place,
                     pierced: fit.pierced,
-                    // Filled in below, once there is a board to bend.
-                    bent: 0,
+                    bent,
                 },
             ));
         }
     }
-    if let Some((fit, mut choice)) = best {
+    if let Some((fit, choice)) = best {
         drawable(&fit)?;
-        // A piercing is repaired instead: a reading that keeps every edge out of every box wins, and when
-        // none of them does, the edge that still cuts through one is bent around it rather than left to be
-        // read as part of the node.
-        choice.bent = bend_clear(&mut choice.board);
         return Ok(choice);
     }
     // A tree with nothing in it: no arrangement has a box to cost, and an empty one is still an answer.
@@ -2867,36 +2866,74 @@ pub fn choose_layout(
 /// the least tangled reading is not a substitute — a map the reader has to unravel is what the report was
 /// about (ADR 0010).
 fn drawable(fit: &Fit) -> Result<(), String> {
-    if fit.crossings == 0 {
+    if fit.pierced == 0 && fit.crossings == 0 {
         return Ok(());
     }
+    let mut detail = Vec::new();
+    if fit.pierced > 0 {
+        detail.push(format!("{} pierced", fit.pierced));
+    }
+    if fit.crossings > 0 {
+        detail.push(format!("{} crossing(s)", fit.crossings));
+    }
     Err(format!(
-        "this map is too dense to draw without crossing its own lines ({} in the cleanest reading): \
-         ask for fewer nodes",
-        fit.crossings
+        "this map is too dense to draw without its lines crossing a shape or each other ({} in the \
+         cleanest reading): ask for fewer nodes",
+        detail.join(", ")
     ))
 }
 
-/// The edges that cross each other. Two edges that share a node meet there by design; any other pair that
-/// meets anywhere is a crossing the reader has to untangle.
+/// The route an edge actually draws: its stored vertices, or the Catmull-Rom curve through them when
+/// the shape is rounded and its stored vertices are sparse. Dense generated routes are already sampled
+/// at a pitch fine enough that their polyline is the route.
+fn route_points(shape: &Shape) -> Vec<[f32; 2]> {
+    let vertices = shape.linear_vertices();
+    if shape.is_round() && vertices.len() > 2 && vertices.len() <= 24 {
+        crate::sketch::curved_samples(&vertices)
+    } else {
+        vertices
+    }
+}
+
+fn polylines_cross(one: &[[f32; 2]], two: &[[f32; 2]]) -> bool {
+    for a in one.windows(2) {
+        for b in two.windows(2) {
+            if segments_cross(a[0], a[1], b[0], b[1]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The edges that cross each other. Two edges that share a node meet there by design; any other pair whose
+/// actual stored routes pass through each other is a crossing. Counted per pair of edges.
 pub fn crossings_of(board: &Board) -> usize {
-    let lines: Vec<(&Shape, [u64; 2])> = board
+    crossings_involving(board, None)
+}
+
+/// Crossings where at least one of the two linear elements is in `affected` (or all crossings when
+/// `affected` is `None`). A Patch uses this to judge only the geometry it moves or adds, so a tangle
+/// already sitting untouched elsewhere on the board does not block an unrelated arrangement.
+pub fn crossings_involving(board: &Board, affected: Option<&[bool]>) -> usize {
+    let lines: Vec<(usize, Vec<[f32; 2]>)> = board
         .shapes
         .iter()
-        .filter(|shape| shape.kind == ShapeKind::Line)
-        .filter_map(|shape| {
-            let from = shape.attach[0]?.shape;
-            let to = shape.attach[1]?.shape;
-            Some((shape, [from, to]))
-        })
+        .enumerate()
+        .filter(|(_, shape)| matches!(shape.kind, ShapeKind::Line | ShapeKind::Arrow))
+        .map(|(index, shape)| (index, route_points(shape)))
+        .filter(|(_, points)| points.len() >= 2)
         .collect();
     let mut crossings = 0;
-    for (index, (one, one_ids)) in lines.iter().enumerate() {
-        for (two, two_ids) in &lines[index + 1..] {
-            if one_ids.iter().any(|id| two_ids.contains(id)) {
+    for (index, (one_index, one)) in lines.iter().enumerate() {
+        for (two_index, two) in &lines[index + 1..] {
+            if let Some(affected) = affected
+                && !affected.get(*one_index).copied().unwrap_or(false)
+                && !affected.get(*two_index).copied().unwrap_or(false)
+            {
                 continue;
             }
-            if segments_cross(one.from, one.to, two.from, two.to) {
+            if polylines_cross(one, two) {
                 crossings += 1;
             }
         }
@@ -2912,27 +2949,36 @@ pub fn crossings_of(board: &Board) -> usize {
 /// Reading is a translation of the map, and a translation does not change which of its own boxes an edge
 /// enters, so a layout can be judged before its place is known.
 pub fn piercings_of(board: &Board) -> usize {
-    let closed: Vec<(&Shape, Rect)> = board
+    piercings_involving(board, None)
+}
+
+/// Piercings where the linear element or the closed shape it enters is in `affected` (or all piercings
+/// when `affected` is `None`). A Patch counts only geometry it moved or added.
+pub fn piercings_involving(board: &Board, affected: Option<&[bool]>) -> usize {
+    let closed: Vec<(usize, &Shape, Rect)> = board
         .shapes
         .iter()
         .enumerate()
         .filter(|(_, shape)| shape.kind.is_closed())
         .filter_map(|(index, shape)| {
             let bounds = item_bounds(board, ItemId::Shape(index))?;
-            Some((shape, bounds))
+            Some((index, shape, bounds))
         })
         .collect();
     let mut pierced = 0;
-    for shape in &board.shapes {
+    for (shape_index, shape) in board.shapes.iter().enumerate() {
         if shape.kind.is_closed() || shape.points.is_empty() && shape.from == shape.to {
             continue;
         }
-        let mut vertices = Vec::with_capacity(shape.points.len() + 2);
-        vertices.push(shape.from);
-        vertices.extend(shape.points.iter().copied());
-        vertices.push(shape.to);
+        let vertices = shape.linear_vertices();
         for (index, pair) in vertices.windows(2).enumerate() {
-            for (box_shape, bounds) in &closed {
+            for (box_index, box_shape, bounds) in &closed {
+                if let Some(affected) = affected
+                    && !affected.get(shape_index).copied().unwrap_or(false)
+                    && !affected.get(*box_index).copied().unwrap_or(false)
+                {
+                    continue;
+                }
                 if segment_pierces(
                     shape,
                     index,
@@ -5081,7 +5127,18 @@ mod tests {
         let why = drawable(&crossed).unwrap_err();
         assert!(why.contains('3'), "the count is not in the refusal: {why}");
         assert!(why.contains("fewer nodes"), "it says what to do: {why}");
+        let pierced = Fit {
+            pierced: 1,
+            crossings: 0,
+            ..crossed
+        };
+        let why = drawable(&pierced).unwrap_err();
+        assert!(
+            why.contains("1 pierced"),
+            "a remaining piercing is dirty: {why}"
+        );
         let clean = Fit {
+            pierced: 0,
             crossings: 0,
             ..crossed
         };
