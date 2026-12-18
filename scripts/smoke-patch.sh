@@ -112,6 +112,18 @@ key Return
 VINJECT
 sleep 3.0
 sleep 1.4
+# The finished answer is a Pending reply (ADR 0013): nothing on the board moves until Accept.
+python3 - "$board" <<'PY'
+import json, sys
+board = json.load(open(sys.argv[1]))["board"]
+shapes = {s["id"]: s for s in board["shapes"]}
+assert shapes[1]["from"] == [120.0, 220.0], "shape 1 moved before Accept"
+assert shapes[2]["from"] == [420.0, 220.0], "shape 2 moved before Accept"
+assert len(board["shapes"]) == 3, f"the pending patch changed the shapes: {len(board['shapes'])}"
+PY
+# `Ctrl`+`Enter` accepts it.
+"$vinject" "$layout" key ctrl+Return
+sleep 1.5
 
 if ! grep -q "one of the elements listed" "$work/model.log"; then
     echo "FAIL: the request did not carry the patch prompt"

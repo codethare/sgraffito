@@ -1892,3 +1892,92 @@ fn a_table_wraps_its_cells_and_its_edges_keep_out_of_them() {
         "no edge came down the channel beside the cells"
     );
 }
+
+// ---- a pending reply and its context disclosure (ADR 0013) ----
+
+#[test]
+fn the_context_disclosure_names_what_a_send_carries_and_what_it_leaves_out() {
+    use sgraffito::ai::{context_disclosure, endpoint_host};
+    let board = context_disclosure(42, 3, None, None, Some("127.0.0.1:11434"));
+    assert_eq!(
+        board,
+        "Sends: prompt 42 chars, 3 messages \u{2192} 127.0.0.1:11434\nNot sent: other elements, notes, image pixels, undo history"
+    );
+    assert!(!board.contains("selected"));
+    assert_eq!(
+        endpoint_host("https://api.example:8443/v1/chat/completions"),
+        "api.example:8443"
+    );
+    assert_eq!(
+        endpoint_host("http://127.0.0.1:11434/v1"),
+        "127.0.0.1:11434"
+    );
+
+    let manifest = sgraffito::patch::Manifest {
+        entries: vec![
+            sgraffito::patch::Entry {
+                id: 1,
+                kind: "rect".into(),
+                label: "Sensors".into(),
+            },
+            sgraffito::patch::Entry {
+                id: 2,
+                kind: "circle".into(),
+                label: "Camera".into(),
+            },
+        ],
+        truncated: true,
+    };
+    let seed = sgraffito::canvas::Seed {
+        text: "hello".into(),
+        frame: sgraffito::canvas::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+        },
+        shapes: vec![1, 2],
+        texts: Vec::new(),
+    };
+    let text = context_disclosure(10, 0, Some(&manifest), Some(&seed), Some("api.example"));
+    assert!(
+        text.contains("2 elements (labels max 40 chars, cut)"),
+        "{text}"
+    );
+    assert!(text.contains("5 chars of selected text"), "{text}");
+    assert!(text.contains("\u{2192} api.example"), "{text}");
+    let none = context_disclosure(10, 0, None, Some(&seed), None);
+    assert!(none.contains("2 selected shapes"), "{none}");
+    assert!(none.contains("no endpoint configured"), "{none}");
+}
+
+#[test]
+fn a_pending_reply_is_named_by_the_view_and_summary() {
+    use sgraffito::ai::{Attention, Chat, Pending};
+    use sgraffito::patch::Patch;
+    let mut chat = Chat::new();
+    assert!(!chat.view().pending);
+    chat.session_mut().pending = Some(Pending { board: 7 });
+    assert!(chat.view().pending);
+    assert!(chat.view().summary.is_none());
+    assert!(matches!(chat.attention(), Attention::Done));
+    chat.session_mut().patch = Some(Patch {
+        moves: vec![(1, [0.0, 0.0]), (2, [6.0, 0.0])],
+        labels: vec![(2, "New".into())],
+        adds: Vec::new(),
+        reroutes: Vec::new(),
+        bounds: sgraffito::canvas::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        },
+    });
+    assert_eq!(
+        chat.view().summary.as_deref(),
+        Some("Moves 1 \u{00b7} Renames 1 \u{00b7} Adds 0")
+    );
+    chat.clear_preview();
+    assert!(chat.session().pending.is_none());
+    assert!(!chat.view().pending);
+}

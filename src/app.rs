@@ -2171,7 +2171,7 @@ impl App {
         }
         // Closing is not cancelling: the request belongs to its conversation and keeps arriving, and the
         // rail's AI block is where it says so. Only the drawing comes off the board.
-        self.ai.hide_preview();
+        self.ai.session_mut().copy_menu = None;
         self.ai.focus = false;
         self.ai.pointer_captured = false;
         self.ai_select_anchor = None;
@@ -2209,7 +2209,7 @@ impl App {
         match self.refresh_ai_preview() {
             Ok(()) => {
                 if self.ai.session().error.is_none() {
-                    self.commit_ai_preview();
+                    self.finish_ai_answer();
                 }
             }
             Err(reason) => self.ai_validation_failed(reason),
@@ -2291,7 +2291,9 @@ impl App {
             return;
         };
         let layout = crate::render::ai_panel_layout(size, toolbar.as_ref());
+        let disclosure_board = self.ai.board().to_string();
         let mut view = self.ai.view();
+        view.disclosure = self.ai_context_disclosure(key, &disclosure_board);
         let content = self.renderer.ai_log_height(&view, layout.log.w);
         let max = (content - layout.log.h).max(0.0);
         {
@@ -2323,11 +2325,21 @@ impl App {
             (None, Some((_, since))) => fold_grow(Some(since), now),
             _ => 1.0,
         };
-        let preview = self.ai.session().preview.clone();
+        // The preview is the panel's: closing the panel hides the drawing but keeps what it would
+        // commit, so a Pending reply is still there — and still unaccepted — when it is opened again.
+        let preview: Option<crate::canvas::Board> = if self.ai.open {
+            self.ai.session().preview.clone()
+        } else {
+            None
+        };
         // A patch preview stands in for the elements it changed: the raster leaves those out, so the copies
         // the overlay paints are the only ones on screen. The list comes from the same function that built
         // the preview, so what is hidden and what is drawn cannot disagree.
-        let preview_skip = self.ai.session().preview_skip.clone();
+        let preview_skip = if self.ai.open {
+            self.ai.session().preview_skip.clone()
+        } else {
+            Vec::new()
+        };
         for (output_key, out) in self.outputs.iter_mut() {
             let had_panel = out.overlay.ai.is_some();
             let had_preview = out.overlay.ai_preview.is_some();
@@ -2421,12 +2433,16 @@ impl App {
             self.dirty = true;
             return;
         }
+        let typed = self.ai.session().input.text.trim().to_string();
+        // A bare Enter while an answer waits for Accept neither sends an expansion nor discards it.
+        if self.ai.session().pending.is_some() && typed.is_empty() {
+            return;
+        }
         let seed = self
             .ai
             .output
             .and_then(|key| self.ai_seed(key, self.ai.board()))
             .or_else(|| self.ai.session().seed.clone());
-        let typed = self.ai.session().input.text.trim().to_string();
         let prompt = if typed.is_empty() {
             if seed.is_none() {
                 return;
@@ -2515,6 +2531,13 @@ impl App {
         } else {
             None
         };
+        // The board's content as it stands when the request goes out: Accept compares it before
+        // committing, and a repair round keeps it (ADR 0013).
+        let sent_board = self
+            .doc
+            .boards
+            .get(&board)
+            .map(crate::canvas::Board::fingerprint);
         {
             let session = self.ai.session_mut();
             session.anchor = anchor;
@@ -2522,9 +2545,12 @@ impl App {
             session.color = color;
             session.seed = seed;
             session.manifest = manifest;
+            session.pending = None;
+            session.sent_board = sent_board;
             session.patch = None;
             session.place = None;
             session.preview = None;
+            session.preview_skip.clear();
             session.error = None;
             session.follow = true;
             session.repairs = 0;
@@ -2651,7 +2677,7 @@ impl App {
                     match self.refresh_ai_preview() {
                         Ok(()) => {
                             if self.ai.session().error.is_none() {
-                                self.commit_ai_preview();
+                                self.finish_ai_answer();
                             }
                         }
                         Err(reason) => self.ai_validation_failed(reason),
@@ -2817,6 +2843,7 @@ impl App {
             session.preview = None;
             session.patch = None;
             session.preview_skip.clear();
+            session.pending = None;
             log(&format!("ai: refused - {reason}"));
         }
         self.refresh_ai();
@@ -2825,9 +2852,13 @@ impl App {
     }
 
     /// Draw the last answer again in another arrangement, without asking the model anything: the Mermaid
-    /// it sent is still in the transcript, so the switch is the same parse and layout as the first draw,
-    /// committed over the diagram that stands there now, as one undo step.
+    /// it sent is still in the transcript, so the switch is the same parse and layout as the first draw.
+    /// The switch is a **Pending reply** — Accept commits it over the diagram that stands there, as one
+    /// undo step — and it never commits on its own or asks the model again (ADR 0013).
     pub(crate) fn cycle_ai_view(&mut self) -> bool {
+        if self.ai.streaming() {
+            return false;
+        }
         let Some(key) = self.ai.output else {
             return false;
         };
@@ -2899,7 +2930,20 @@ impl App {
             "ai: view switched to {} without asking the model",
             next.name()
         ));
-        self.commit_ai_preview();
+        // A view switch is a new pending preview, not a commit: it waits for Accept like the answer did,
+        // and a switch made after an earlier Accept captures the board as it stands now (ADR 0013).
+        let fingerprint = self
+            .doc
+            .boards
+            .get(&board_name)
+            .map(crate::canvas::Board::fingerprint)
+            .unwrap_or(0);
+        {
+            let session = self.ai.session_mut();
+            if session.pending.is_none() {
+                session.pending = Some(crate::ai::Pending { board: fingerprint });
+            }
+        }
         self.refresh_ai();
         self.dirty = true;
         true
@@ -3205,12 +3249,29 @@ impl App {
             return false;
         };
         let board_name = self.ai.board().to_string();
-        let Some(frame) = self.ai.session().seed.as_ref().map(|seed| seed.frame) else {
-            return false;
-        };
         let next = crate::patch::next_kind(self.ai.session().view, &parsed.tree);
         let Some(board) = self.doc.boards.get(&board_name) else {
             return false;
+        };
+        // A pending Patch keeps the frame of the selection it was asked about. After an accepted
+        // Patch the seed is gone, so a second switch starts from what the rearranged selection covers.
+        let frame = match self.ai.session().seed.as_ref().map(|seed| seed.frame) {
+            Some(frame) => frame,
+            None => {
+                let Some(selection) = self
+                    .ai
+                    .output
+                    .and_then(|key| self.outputs.get(&key))
+                    .and_then(|out| out.overlay.selection.as_ref())
+                else {
+                    return false;
+                };
+                let Some(frame) = crate::canvas::selection_frame(board, &selection.items, None)
+                else {
+                    return false;
+                };
+                frame
+            }
         };
         let renderer = &mut self.renderer;
         let plan = crate::patch::plan_pinned(
@@ -3224,12 +3285,21 @@ impl App {
         match plan {
             Ok(patch) => {
                 let (preview, skip) = crate::patch::preview(board, &patch);
+                let fingerprint = self
+                    .doc
+                    .boards
+                    .get(&board_name)
+                    .map(crate::canvas::Board::fingerprint)
+                    .unwrap_or(0);
                 let session = self.ai.session_mut();
                 session.patch = Some(patch);
                 session.preview = Some(preview);
                 session.preview_skip = skip;
                 session.view = Some(next);
                 session.error = None;
+                if session.pending.is_none() {
+                    session.pending = Some(crate::ai::Pending { board: fingerprint });
+                }
                 self.refresh_ai();
                 self.dirty = true;
                 true
@@ -3342,6 +3412,126 @@ impl App {
             "ai: rearranged {} element(s) in place",
             selected.len()
         ));
+    }
+
+    /// A validated answer has finished and its preview is laid out: hold it as a **Pending reply** and
+    /// wait for Accept or Discard (ADR 0013). The document stays untouched.
+    fn finish_ai_answer(&mut self) {
+        let Some(board) = self.ai.session().sent_board else {
+            self.ai.clear_preview();
+            self.ai.session_mut().error = Some("the request carried no board to check".to_string());
+            self.refresh_ai();
+            self.dirty = true;
+            return;
+        };
+        let session = self.ai.session_mut();
+        session.pending = Some(crate::ai::Pending { board });
+        session.error = None;
+        session.unread = false;
+        log("ai: answer awaiting accept");
+        self.refresh_ai();
+        self.refresh_toolbar();
+        self.dirty = true;
+    }
+
+    /// Accept the shown conversation's **Pending reply**: commit its preview as one undo step when
+    /// the board still reads as it did when the request was sent, or refuse it as stale and drop the
+    /// preview when anything changed (ADR 0013).
+    pub(crate) fn accept_ai(&mut self) -> bool {
+        let Some(pending) = self.ai.session().pending else {
+            return false;
+        };
+        if self.ai.streaming() {
+            return false;
+        }
+        let board_name = self.ai.board().to_string();
+        let current = self
+            .doc
+            .boards
+            .get(&board_name)
+            .map(crate::canvas::Board::fingerprint);
+        if current != Some(pending.board) {
+            let reason = if self.doc.boards.contains_key(&board_name) {
+                "the board changed since the request was sent; send it again"
+            } else {
+                "the board is gone; send it again"
+            };
+            self.ai.clear_preview();
+            self.ai.session_mut().error = Some(reason.to_string());
+            log("ai: refused - the pending answer's board changed before it was accepted");
+            self.refresh_ai();
+            self.refresh_toolbar();
+            self.dirty = true;
+            return false;
+        }
+        if self.ai.session().preview.is_none() && self.ai.session().patch.is_none() {
+            self.ai.clear_preview();
+            self.ai.session_mut().error = Some("the answer produced nothing to apply".into());
+            self.refresh_ai();
+            self.refresh_toolbar();
+            self.dirty = true;
+            return false;
+        }
+        self.commit_ai_preview();
+        true
+    }
+
+    /// Drop the shown conversation's **Pending reply** without touching the document: the transcript
+    /// keeps the exchange.
+    pub(crate) fn discard_ai(&mut self) -> bool {
+        if self.ai.session().pending.is_none() {
+            return false;
+        }
+        self.ai.clear_preview();
+        log("ai: pending answer discarded");
+        self.refresh_ai();
+        self.refresh_toolbar();
+        self.dirty = true;
+        true
+    }
+
+    /// The panel's **Context disclosure** for the next send in the shown conversation, computed from
+    /// the live input, selection seed and manifest, the earlier messages and the resolved endpoint host.
+    fn ai_context_disclosure(&self, key: u32, board: &str) -> String {
+        let session = self.ai.session();
+        let seed = self.ai_seed(key, board).or_else(|| session.seed.clone());
+        let typed = session.input.text.trim();
+        let prompt_chars = if !typed.is_empty() {
+            typed.chars().count()
+        } else if seed.is_some() {
+            crate::ai::EXPAND_PROMPT.chars().count()
+        } else {
+            0
+        };
+        let history = session
+            .messages
+            .iter()
+            .filter(|message| !message.streaming && !message.text.trim().is_empty())
+            .count()
+            .min(crate::ai::MAX_HISTORY_MESSAGES);
+        let manifest = if self.ai.scope() == crate::ai::Scope::Selection {
+            let ids = seed
+                .as_ref()
+                .map(|seed| seed.shapes.clone())
+                .unwrap_or_default();
+            self.doc
+                .boards
+                .get(board)
+                .map(|board| crate::patch::Manifest::of_ids(board, &ids))
+                .filter(|manifest| !manifest.is_empty())
+        } else {
+            None
+        };
+        let host = crate::ai::resolve(crate::config::current())
+            .ok()
+            .map(|settings| crate::ai::endpoint_host(&settings.endpoint).to_string());
+        crate::ai::context_disclosure(
+            prompt_chars,
+            history,
+            manifest.as_ref(),
+            seed.as_ref(),
+            host.as_deref(),
+        )
     }
 
     fn commit_ai_preview(&mut self) {

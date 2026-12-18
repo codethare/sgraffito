@@ -904,3 +904,57 @@ fn a_rearrangement_of_a_routed_diagram_keeps_its_routes_clean() {
     }
     let _ = (MapKind::Grid, Dir::Right, leaf);
 }
+
+#[test]
+fn the_board_fingerprint_follows_board_content() {
+    let mut drawing = board(vec![shape(1, ShapeKind::Rect, [0.0, 0.0], [80.0, 60.0])]);
+    let start = drawing.fingerprint();
+    assert_eq!(
+        start,
+        drawing.fingerprint(),
+        "an untouched board changed its digest"
+    );
+    drawing.shapes[0].to = [90.0, 60.0];
+    let moved = drawing.fingerprint();
+    assert_ne!(start, moved, "a moved shape left the digest alone");
+    drawing.texts.push(label(1, "Sensors", 10.0, 10.0));
+    let labelled = drawing.fingerprint();
+    assert_ne!(moved, labelled, "a new label left the digest alone");
+    let mut restored = board(vec![shape(1, ShapeKind::Rect, [0.0, 0.0], [80.0, 60.0])]);
+    assert_eq!(restored.fingerprint(), start);
+    restored.shapes.clear();
+    assert_ne!(
+        restored.fingerprint(),
+        start,
+        "a deleted shape left the digest alone"
+    );
+}
+
+#[test]
+fn a_patch_summary_counts_real_moves_renames_and_adds() {
+    let bounds = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+    };
+    let empty = Patch {
+        moves: Vec::new(),
+        labels: Vec::new(),
+        adds: Vec::new(),
+        reroutes: Vec::new(),
+        bounds,
+    };
+    assert_eq!(empty.summary(), "No change");
+    let patch = Patch {
+        moves: vec![(1, [0.0, 0.0]), (2, [6.0, 0.0])],
+        labels: vec![(2, "New".into())],
+        adds: Vec::new(),
+        reroutes: Vec::new(),
+        bounds,
+    };
+    assert_eq!(
+        patch.summary(),
+        "Moves 1 \u{00b7} Renames 1 \u{00b7} Adds 0"
+    );
+}

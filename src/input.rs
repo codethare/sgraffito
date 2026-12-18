@@ -578,12 +578,24 @@ impl KeyboardHandler for App {
             self.cycle_ai_view();
             return;
         }
+        // `Ctrl+Enter` accepts the answer waiting for review, whether or not the input line is focused.
+        if self.ctrl
+            && matches!(event.keysym, Keysym::Return | Keysym::KP_Enter)
+            && self.ai.open
+            && self.ai.session().pending.is_some()
+        {
+            self.accept_ai();
+            return;
+        }
         // The AI panel's input line takes its own keys first: `Enter` sends, `Shift+Enter` adds a line,
-        // `Esc` closes the panel, and everything else — including `Ctrl+V` — is the ordinary text path.
+        // `Esc` discards a pending answer or closes the panel, and everything else — including
+        // `Ctrl+V` — is the ordinary text path.
         if self.ai.open && self.ai.focus {
             if event.keysym == Keysym::Escape {
                 if self.preedit_is_empty() {
-                    self.close_ai();
+                    if !self.discard_ai() {
+                        self.close_ai();
+                    }
                 } else {
                     // The input method owns `Esc` while it has a preedit; all it does here is drop it.
                     self.ai.session_mut().preedit.clear();
@@ -1133,7 +1145,9 @@ impl App {
         // The AI panel is the largest transient thing on screen: it goes before the rail's menus, and
         // before `Esc` locks. A focused input line has already handled its own `Esc` in `press_key`.
         if self.ai.open {
-            self.close_ai();
+            if !self.discard_ai() {
+                self.close_ai();
+            }
             return;
         }
         // An open menu is the most transient thing on the screen, so it closes first: a second `Esc` then
@@ -1396,9 +1410,15 @@ impl App {
                 if layout.send.contains(x, y) {
                     if self.ai.streaming() {
                         self.stop_ai();
+                    } else if self.ai.session().pending.is_some() {
+                        self.accept_ai();
                     } else {
                         self.send_ai();
                     }
+                    return;
+                }
+                if self.ai.session().pending.is_some() && layout.discard.contains(x, y) {
+                    self.discard_ai();
                     return;
                 }
                 if layout.view.contains(x, y) {

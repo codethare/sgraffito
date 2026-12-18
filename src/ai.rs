@@ -106,6 +106,56 @@ pub const PREVIEW_INTERVAL: Duration = Duration::from_millis(120);
 /// request, so naming the act is enough.
 pub const EXPAND_PROMPT: &str = "Expand the selected content into a mind map.";
 
+/// The host part of an endpoint URL, as the context disclosure names it: no scheme, path or query.
+pub fn endpoint_host(endpoint: &str) -> &str {
+    let after = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest);
+    after.split('/').next().unwrap_or(after)
+}
+
+/// The panel's **Context disclosure** (ADR 0013): one line naming what a send carries — prompt,
+/// earlier messages, element manifest or selected shapes, selected text — and where it goes, then a
+/// line naming what it leaves out. Kept pure so the caller supplies the live counts and the endpoint
+/// host it resolved; nothing here reads configuration or the document.
+pub fn context_disclosure(
+    prompt_chars: usize,
+    history: usize,
+    manifest: Option<&crate::patch::Manifest>,
+    seed: Option<&crate::canvas::Seed>,
+    host: Option<&str>,
+) -> String {
+    let mut parts = vec![
+        format!("prompt {prompt_chars} chars"),
+        format!("{history} messages"),
+    ];
+    if let Some(manifest) = manifest {
+        let cut = if manifest.truncated { ", cut" } else { "" };
+        parts.push(format!(
+            "{} elements (labels max 40 chars{cut})",
+            manifest.entries.len()
+        ));
+    } else if let Some(seed) = seed {
+        parts.push(format!("{} selected shapes", seed.shapes.len()));
+    }
+    if let Some(seed) = seed
+        && !seed.text.is_empty()
+    {
+        parts.push(format!(
+            "{} chars of selected text",
+            seed.text.chars().count()
+        ));
+    }
+    let route = match host {
+        Some(host) if !host.is_empty() => format!(" \u{2192} {host}"),
+        _ => " \u{2192} no endpoint configured".to_string(),
+    };
+    format!(
+        "Sends: {}{route}\nNot sent: other elements, notes, image pixels, undo history",
+        parts.join(", ")
+    )
+}
+
 /// How far one wheel notch moves the transcript, in logical pixels, before a burst multiplies it. A
 /// transcript line is 13 pt, so a notch is a line and a half: 48 was two and a half lines before the burst
 /// and ten with it, which read as a jump rather than a scroll. A touchpad does not use this — it reports
@@ -359,6 +409,14 @@ pub fn burst_label(factor: f32) -> String {
 ///
 /// Every board has its own, so a prompt written while one board is on screen can never continue
 /// another board's conversation, reuse its context, or replace its diagram.
+/// An answer that has finished and is waiting for **Accept** or **Discard** (ADR 0013): its preview
+/// is on the board but nothing is in the document until the reader accepts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pending {
+    /// The target board's content digest when the request was sent.
+    pub board: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub messages: Vec<Message>,
@@ -412,6 +470,12 @@ pub struct Session {
     /// An answer finished while nobody was looking at this conversation: the rail shows a mark, and
     /// opening the conversation is what settles it.
     pub unread: bool,
+    /// A finished answer whose preview waits for Accept or Discard; never set while streaming or
+    /// failed, and cleared by the commit, a discard or a stale refusal.
+    pub pending: Option<Pending>,
+    /// The target board's digest frozen when the request was sent: carried through repair rounds and
+    /// copied into `pending` once the answer validates.
+    pub sent_board: Option<u64>,
     /// How many automatic repair rounds the current exchange has already used. Reset when a new
     /// question starts; view switches and Ctrl+L never touch it.
     pub repairs: usize,
@@ -479,6 +543,8 @@ impl Session {
             place: None,
             view: None,
             unread: false,
+            pending: None,
+            sent_board: None,
             repairs: 0,
             selection: None,
             copy_menu: None,
@@ -751,6 +817,8 @@ impl Chat {
         // that failed or was committed leaves no instruction behind for the next one.
         session.seed = None;
         session.place = None;
+        // A reply whose preview is gone is no longer pending, and the request that asked it is over.
+        session.pending = None;
     }
 
     /// Record a failure against `board`'s own conversation, whether or not that board is on screen.
@@ -760,6 +828,10 @@ impl Chat {
             .entry((board.to_string(), Scope::Board))
             .or_default();
         session.preview = None;
+        session.patch = None;
+        session.preview_skip.clear();
+        session.pending = None;
+        session.sent_board = None;
         session.error = Some(reason.to_string());
     }
 
@@ -769,6 +841,10 @@ impl Chat {
         let key = self.streaming.clone().unwrap_or_else(|| self.key.clone());
         let session = self.sessions.entry(key).or_default();
         session.preview = None;
+        session.patch = None;
+        session.preview_skip.clear();
+        session.pending = None;
+        session.sent_board = None;
         session.error = Some(reason.to_string());
     }
 
@@ -784,6 +860,14 @@ impl Chat {
             if session.error.is_some() {
                 return Attention::Failed;
             }
+            seen = Attention::Done;
+        }
+        if matches!(seen, Attention::Idle)
+            && self
+                .sessions
+                .values()
+                .any(|session| session.pending.is_some())
+        {
             seen = Attention::Done;
         }
         seen
@@ -855,6 +939,13 @@ impl Chat {
             view: session.view.map(|kind| kind.name()),
             selection: session.selection,
             copy_menu: session.copy_menu,
+            pending: session.pending.is_some(),
+            summary: if session.pending.is_some() {
+                session.patch.as_ref().map(crate::patch::Patch::summary)
+            } else {
+                None
+            },
+            disclosure: String::new(),
         }
     }
 

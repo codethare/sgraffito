@@ -713,6 +713,19 @@ impl Board {
         self.shapes.push(shape);
     }
 
+    /// A digest of everything this board holds, in the fields and order the store writes: two calls
+    /// agree while the board is untouched, and moving a shape, rewriting a label, editing a note or
+    /// clearing a stroke changes it. A pending AI reply is checked against it before it is accepted
+    /// (ADR 0013); the digest is never persisted.
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            bytes.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     /// The box everything on this board covers — shapes, their labels, notes and strokes. It is what a
     /// diagram is moved and centred by when it is placed onto a board.
     pub fn content_bounds(&self) -> Option<Rect> {
@@ -4715,6 +4728,8 @@ pub enum AiButton {
     Close,
     /// The one that sends a failed request again, beside the question it failed to answer.
     Retry,
+    /// Drop the pending answer's preview without touching the document.
+    Discard,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -4752,6 +4767,12 @@ pub struct AiView {
     pub copy_menu: Option<[f32; 2]>,
     /// Whether the input line has the keyboard: an empty field shows its caret only while it does.
     pub focus: bool,
+    /// A finished answer whose preview waits for Accept or Discard.
+    pub pending: bool,
+    /// What a pending Patch changes, as counts: `Moves 3 · Renames 1 · Adds 1`.
+    pub summary: Option<String>,
+    /// What a send carries and what it leaves out, as the panel states it.
+    pub disclosure: String,
     /// Which control the pointer is on, and how far its wash has opened.
     pub hover: Option<AiButton>,
     pub hover_grow: f32,
@@ -4775,6 +4796,9 @@ impl Default for AiView {
             focus: false,
             hover: None,
             hover_grow: 1.0,
+            pending: false,
+            summary: None,
+            disclosure: String::new(),
         }
     }
 }

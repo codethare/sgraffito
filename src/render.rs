@@ -2984,6 +2984,46 @@ impl Renderer {
             }
         }
 
+        // The pending Patch's counts and the context disclosure sit above the input plate: what
+        // Accept will change, and what a send carries and leaves out (ADR 0013).
+        if let Some(summary) = &view.summary {
+            let item = TextItem {
+                x: layout.summary.x,
+                y: layout.summary.y,
+                color: AI_TEXT.to_string(),
+                size: AI_STATUS_SIZE,
+                text: summary.clone(),
+                link: None,
+                container: None,
+            };
+            self.draw_text_clipped(
+                pixmap,
+                &item,
+                screen,
+                None,
+                Some(layout.summary.w),
+                Some(layout.summary),
+            );
+        }
+        if !view.disclosure.is_empty() {
+            let item = TextItem {
+                x: layout.disclosure.x,
+                y: layout.disclosure.y,
+                color: AI_MUTED.to_string(),
+                size: AI_STATUS_SIZE,
+                text: view.disclosure.clone(),
+                link: None,
+                container: None,
+            };
+            self.draw_text_clipped(
+                pixmap,
+                &item,
+                screen,
+                None,
+                Some(layout.disclosure.w),
+                Some(layout.disclosure),
+            );
+        }
         // The input line: the typed question, the input method's preedit where the caret is, and a
         // placeholder when there is nothing to type over.
         round_rect(
@@ -3040,9 +3080,16 @@ impl Renderer {
             );
         }
 
-        // The button says what it does: send while there is nothing to stop, stop while an answer is
-        // arriving. A muted fill rather than a disabled control, because stopping is the useful action.
-        let label = if view.streaming { "stop" } else { "send" };
+        // The button says what it does: send while idle, stop while an answer is arriving, and
+        // accept while a finished answer waits for review. A muted fill on stop rather than a
+        // disabled control, because stopping is the useful action.
+        let label = if view.streaming {
+            "stop"
+        } else if view.pending {
+            "accept"
+        } else {
+            "send"
+        };
         round_rect(
             pixmap,
             screen.ui_rect(layout.send),
@@ -3065,6 +3112,30 @@ impl Renderer {
         );
         self.draw_text(pixmap, &button, screen, None, None, None);
         wash(pixmap, layout.send, view.hover == Some(AiButton::Send));
+        if view.pending {
+            round_rect(
+                pixmap,
+                screen.ui_rect(layout.discard),
+                AI_BUBBLE_RADIUS * scale,
+                parse_hex(AI_BUTTON_MUTED),
+                None,
+            );
+            let word = self.measure_text("discard", AI_SEND_SIZE, None).0;
+            let button = toolbar_text(
+                layout.discard.x + (layout.discard.w - word) / 2.0,
+                layout.discard.y,
+                layout.discard.h,
+                AI_SEND_SIZE,
+                TOOLBAR_FOREGROUND,
+                "discard",
+            );
+            self.draw_text(pixmap, &button, screen, None, None, None);
+            wash(
+                pixmap,
+                layout.discard,
+                view.hover == Some(AiButton::Discard),
+            );
+        }
         if let Some(at) = view.copy_menu
             && view.selection.is_some_and(|(a, b)| a != b)
         {
@@ -3139,6 +3210,9 @@ impl Renderer {
         y: f32,
     ) -> Option<AiButton> {
         let retry = self.ai_retry_rect(view, layout);
+        if view.pending && layout.panel.contains(x, y) && layout.discard.contains(x, y) {
+            return Some(AiButton::Discard);
+        }
         ai_button_in(layout, retry, x, y)
     }
 
@@ -6506,6 +6580,12 @@ pub struct AiPanelLayout {
     pub view: Rect,
     pub send: Rect,
     pub scrollbar: Rect,
+    /// Drop a pending answer's preview; hit-tested only while a reply waits for Accept.
+    pub discard: Rect,
+    /// The pending Patch's counts line, above the context disclosure.
+    pub summary: Rect,
+    /// What a send carries and what it leaves out, between the transcript and the input plate.
+    pub disclosure: Rect,
 }
 
 /// The control of the panel at a point, given its layout and the retry's box (drawn only while a send
@@ -6574,6 +6654,14 @@ const AI_SCROLLBAR_MIN: f32 = 24.0;
 const AI_COPY_MENU_WIDTH: f32 = 68.0;
 const AI_COPY_MENU_HEIGHT: f32 = 26.0;
 const AI_COPY_MENU_INSET: f32 = 4.0;
+/// The discard control beside accept: wide enough for its word.
+const AI_DISCARD_WIDTH: f32 = 64.0;
+/// The two rows between the transcript and the input plate: a pending Patch's summary line and the
+/// context disclosure. Fixed heights so layout, hit test and damage need not know their text.
+const AI_SUMMARY_HEIGHT: f32 = 16.0;
+/// Up to five wrapped lines at the status size; a long host or a truncated manifest still fits.
+const AI_DISCLOSURE_HEIGHT: f32 = 66.0;
+const AI_ROW_GAP: f32 = 4.0;
 
 /// `#rrggbbaa`: the card, its two bubble fills, the ink on them, and the input plate.
 const AI_PANEL_FILL: &str = "#1c1c1ce6";
@@ -6600,6 +6688,9 @@ fn shifted(layout: &AiPanelLayout, dx: f32) -> AiPanelLayout {
         close: shift(layout.close),
         view: shift(layout.view),
         send: shift(layout.send),
+        discard: shift(layout.discard),
+        summary: shift(layout.summary),
+        disclosure: shift(layout.disclosure),
         scrollbar: shift(layout.scrollbar),
     }
 }
@@ -6723,7 +6814,25 @@ pub fn ai_panel_layout_at(
         h: input_h,
     };
     let log_top = header.y + header.h + AI_PANEL_GAP;
-    let log_bottom = (input.y - AI_PANEL_GAP).max(log_top);
+    // Between the transcript and the input plate: the pending Patch summary, then the context
+    // disclosure. Fixed heights keep the layout, the hit test and the damage box on one value.
+    let footer = (input.y - AI_PANEL_GAP).max(log_top);
+    let disclosure_h = AI_DISCLOSURE_HEIGHT.min((footer - log_top).max(0.0));
+    let disclosure = Rect {
+        x: panel.x + AI_PANEL_PAD,
+        y: footer - disclosure_h,
+        w: inner_w,
+        h: disclosure_h,
+    };
+    let summary_bottom = (disclosure.y - AI_ROW_GAP).max(log_top);
+    let summary_h = AI_SUMMARY_HEIGHT.min((summary_bottom - log_top).max(0.0));
+    let summary = Rect {
+        x: panel.x + AI_PANEL_PAD,
+        y: summary_bottom - summary_h,
+        w: inner_w,
+        h: summary_h,
+    };
+    let log_bottom = (summary.y - AI_ROW_GAP).max(log_top);
     let log = Rect {
         x: panel.x + AI_PANEL_PAD,
         y: log_top,
@@ -6748,6 +6857,12 @@ pub fn ai_panel_layout_at(
         w: AI_SEND_WIDTH.min(input.w.max(0.0)),
         h: AI_SEND_HEIGHT.min(input.h.max(0.0)),
     };
+    let discard = Rect {
+        x: (send.x - AI_DISCARD_WIDTH - AI_PANEL_GAP).max(input.x + AI_INSET),
+        y: send.y,
+        w: AI_DISCARD_WIDTH.min(input.w.max(0.0)),
+        h: send.h,
+    };
     let scrollbar = Rect {
         x: log.x + log.w - AI_SCROLLBAR_WIDTH,
         y: log.y,
@@ -6762,6 +6877,9 @@ pub fn ai_panel_layout_at(
         close,
         view,
         send,
+        discard,
+        summary,
+        disclosure,
         scrollbar,
     }
 }

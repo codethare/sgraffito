@@ -207,6 +207,24 @@ impl Patch {
             && self.adds.is_empty()
             && self.reroutes.is_empty()
     }
+
+    /// One line naming what this Patch changes: moved shapes, rewritten labels and added elements, for
+    /// the pending review's summary row (ADR 0013). `No change` when the plan asks for nothing.
+    pub fn summary(&self) -> String {
+        if self.is_empty() {
+            return "No change".to_string();
+        }
+        let moves = self
+            .moves
+            .iter()
+            .filter(|(_, d)| d[0].abs() >= 0.01 || d[1].abs() >= 0.01)
+            .count();
+        format!(
+            "Moves {moves} \u{00b7} Renames {} \u{00b7} Adds {}",
+            self.labels.len(),
+            self.adds.len()
+        )
+    }
 }
 
 /// Read the reply's tree against the manifest and give each named element its new place inside `frame`.

@@ -6321,3 +6321,96 @@ fn a_cached_frame_with_damage_still_paints_the_hint() {
         "the second frame painted {painted} hint pixels"
     );
 }
+
+#[test]
+fn the_panel_reserves_rows_for_a_pending_review_and_hit_tests_discard_only_then() {
+    let (w, h) = (900u32, 600u32);
+    let toolbar = ai_toolbar();
+    let layout = ai_panel_layout((w as f32, h as f32), Some(&toolbar));
+    for part in [layout.summary, layout.disclosure, layout.discard] {
+        assert!(
+            part.x >= layout.panel.x - 0.01
+                && part.y >= layout.panel.y - 0.01
+                && part.x + part.w <= layout.panel.x + layout.panel.w + 0.01
+                && part.y + part.h <= layout.panel.y + layout.panel.h + 0.01,
+            "{part:?} escapes {:?}",
+            layout.panel
+        );
+    }
+    assert!(layout.log.y + layout.log.h <= layout.summary.y + 0.01);
+    assert!(layout.summary.y + layout.summary.h <= layout.disclosure.y + 0.01);
+    assert!(layout.disclosure.y + layout.disclosure.h <= layout.input.y + 0.01);
+    assert!(layout.discard.x + layout.discard.w <= layout.send.x + 0.01);
+    // The discard control is hit only while a reply waits for review; the same spot is the
+    // input plate otherwise.
+    let (x, y) = (
+        layout.discard.x + layout.discard.w / 2.0,
+        layout.discard.y + layout.discard.h / 2.0,
+    );
+    let mut renderer = Renderer::new();
+    let pending = AiView {
+        pending: true,
+        ..AiView::default()
+    };
+    assert_eq!(
+        renderer.ai_button_at(&pending, &layout, x, y),
+        Some(sgraffito::canvas::AiButton::Discard)
+    );
+    assert_eq!(
+        renderer.ai_button_at(&AiView::default(), &layout, x, y),
+        Some(sgraffito::canvas::AiButton::Input)
+    );
+}
+
+#[test]
+fn a_pending_review_draws_its_summary_disclosure_and_controls() {
+    let (w, h) = (900u32, 600u32);
+    let toolbar = ai_toolbar();
+    let layout = ai_panel_layout((w as f32, h as f32), Some(&toolbar));
+    let draw = |view: AiView| {
+        let overlay = Overlay {
+            toolbar: Some(toolbar.clone()),
+            ai: Some(view),
+            ..Default::default()
+        };
+        let mut buf = buffer(w, h);
+        Renderer::new().render(
+            &mut buf,
+            w,
+            h,
+            1.0,
+            View::default(),
+            &Board::default(),
+            &overlay,
+            None,
+        );
+        buf
+    };
+    let idle = draw(ai_view());
+    let pending = draw(AiView {
+        pending: true,
+        summary: Some("Moves 2 \u{00b7} Renames 1 \u{00b7} Adds 0".into()),
+        disclosure: "Sends: prompt 4 chars, 0 messages \u{2192} 127.0.0.1:11434\nNot sent: other elements, notes, image pixels, undo history".into(),
+        ..ai_view()
+    });
+    for (name, rect) in [
+        ("summary", layout.summary),
+        ("disclosure", layout.disclosure),
+        ("discard", layout.discard),
+        ("accept", layout.send),
+    ] {
+        let mut changed = 0;
+        for y in rect.y as u32..(rect.y + rect.h) as u32 {
+            for x in rect.x as u32..(rect.x + rect.w) as u32 {
+                let i = ((y * w + x) * 4) as usize;
+                if idle[i..i + 4] != pending[i..i + 4] {
+                    changed += 1;
+                }
+            }
+        }
+        assert!(
+            changed > 5,
+            "the pending review changed nothing in the {name} box ({changed} pixels)"
+        );
+    }
+}

@@ -110,6 +110,31 @@ What the assistant answers with: prose, then at most one fenced Mermaid block �
 geometry.
 _Avoid_: response, answer, message
 
+**Pending reply**:
+A finished **Reply** whose diagram or **Patch** preview is on the board but has not been added to the
+document. It becomes content only on **Accept**; a newer request, **Discard** or a refusal drops it,
+and the transcript keeps its text.
+_Avoid_: draft, proposal, uncommitted answer
+
+**Accept**:
+The one action that turns a **Pending reply** into document elements: one undo step, and, for a new
+diagram or a **Patch**, the elements it placed become the **Selection**.
+_Avoid_: commit, apply, insert
+
+**Discard**:
+Drop a **Pending reply**'s preview without touching the document; the transcript keeps the exchange.
+_Avoid_: cancel, reject, close
+
+**Stale reply**:
+A **Pending reply** whose **Board** no longer holds what it held when the request was sent. Asking to
+**Accept** it is refused and nothing is applied: no re-layout, no retry, no silent rebase.
+_Avoid_: outdated, expired
+
+**Context disclosure**:
+The panel's own line naming what a send carries — prompt, earlier messages, element manifest, selected
+text, endpoint host — and what it leaves out: other elements, notes, image pixels and undo history.
+_Avoid_: consent dialog, privacy notice
+
 **Target**:
 What a **Reply**'s block is applied to: new elements on a board, or the existing elements a **Selection** holds.
 _Avoid_: mode, scope (that is which panel is looking), sink
